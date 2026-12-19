@@ -1,6 +1,6 @@
 # Catalog schema v2 migration
 
-Alembic revision `0002_catalog_v2` (after `0001_initial`) extends the existing worker catalog schema with the target domain entities while preserving existing worker tables, columns and data.
+Alembic revisions `0002_catalog_v2` and `0003_duplicate_checks` extend the existing worker catalog schema with the target domain entities and persisted duplicate check results while preserving existing worker tables, columns and data. `0003_duplicate_checks` adds only the `duplicate_checks` table and its indexes; see `docs/duplicate-service.md` for its fields and use.
 
 ## What the migration adds
 
