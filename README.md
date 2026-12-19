@@ -29,7 +29,7 @@
 - Развёртывание в существующем Compose-проекте `media`, без нового независимого стека.
 - Собственная минимальная реализация клиента Яндекс Музыки без зависимости от стороннего загрузчика.
 
-Подробнее: [docs/architecture.md](docs/architecture.md) и [docs/decisions/0001-technology-baseline.md](docs/decisions/0001-technology-baseline.md).
+Подробнее: [docs/architecture.md](docs/architecture.md), [docs/api-contracts.md](docs/api-contracts.md), [ADR 0001](docs/decisions/0001-technology-baseline.md) и [ADR 0002](docs/decisions/0002-api-boundaries-and-data-flow.md).
 
 ## Структура репозитория
 
@@ -55,9 +55,12 @@ docs/      видение, архитектура, модель данных и 
 
 - [docs/vision.md](docs/vision.md)
 - [docs/architecture.md](docs/architecture.md)
+- [docs/api-contracts.md](docs/api-contracts.md)
 - [docs/domain-model.md](docs/domain-model.md)
 - [docs/current-state.md](docs/current-state.md)
 - [docs/github-workflow.md](docs/github-workflow.md)
+- [ADR 0001: технологическая основа](docs/decisions/0001-technology-baseline.md)
+- [ADR 0002: границы API, фоновые jobs и владение данными](docs/decisions/0002-api-boundaries-and-data-flow.md)
 
 ## Разработка
 
