@@ -81,9 +81,23 @@ The reference fragment is `deploy/compose.media.yml`. Copy the `music-library-we
      ".backup '/home/eugene/Music/database/catalog.sqlite3.bak-$(date +%Y%m%d-%H%M%S)'"
    ```
 
-3. Merge the services from `deploy/compose.media.yml` into `/opt/docker/media/compose.yml`.
+3. Inspect ownership and permissions of the host directories before starting any service:
 
-4. Validate the merged Compose file:
+   ```sh
+   stat -c '%u:%g %a %n' \
+     /home/eugene/Music/database \
+     /home/eugene/Music/database/catalog.sqlite3* \
+     /home/eugene/Music/inbox \
+     /home/eugene/Music/library \
+     /home/eugene/Music/quarantine \
+     /opt/docker/media/music-catalog/config
+   ```
+
+   Set `MLM_UID` and `MLM_GID` to match the existing owner and group used by the `media` stack. The database directory, `catalog.sqlite3` and its `-wal` and `-shm` files must be writable by `MLM_UID`, audio directories must be writable by the worker, and the config directory must contain the existing `config.yaml` and allow creating `catalog-worker.lock`. Get separate approval before changing ownership of shared volumes.
+
+4. Merge the services from `deploy/compose.media.yml` into `/opt/docker/media/compose.yml`.
+
+5. Validate the merged Compose file:
 
    ```sh
    docker compose -f /opt/docker/media/compose.yml config >/dev/null
@@ -161,13 +175,16 @@ docker logs --tail 100 <container-name>
      /opt/docker/media/compose.yml
    ```
 
-3. Validate and reconcile the existing project:
+3. Validate the restored project and restart the old catalog service:
 
    ```sh
    docker compose -f /opt/docker/media/compose.yml config >/dev/null
-   docker compose -f /opt/docker/media/compose.yml ps
+   docker compose -f /opt/docker/media/compose.yml up -d music-catalog
+   docker compose -f /opt/docker/media/compose.yml ps music-catalog
    ```
 
-4. If migrations changed the database, restore the catalog database backup only after stopping writers and confirming the old worker is stopped. Do not delete or modify audio volumes during rollback.
+   Confirm the new services are absent and `music-catalog` is running before processing music again.
+
+4. If migrations changed the database, restore the catalog database backup only after stopping all writers and confirming the old worker is stopped. Do not delete or modify audio volumes during rollback.
 
 The image tag is local and can remain on the host; no separate Compose stack or named volumes are created.
