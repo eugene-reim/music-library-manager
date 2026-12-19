@@ -195,6 +195,18 @@ ERROR_SUMMARIES = {
 }
 
 
+def _safe_fetch_error(error: Exception, code: str) -> Exception:
+    summary = ERROR_SUMMARIES.get(code, ERROR_SUMMARIES["fetch_failed"])
+    if isinstance(error, YandexRateLimitError):
+        return YandexRateLimitError(summary, retry_after=getattr(error, "retry_after", None))
+    if isinstance(error, YandexUnavailableError):
+        return YandexUnavailableError(summary, retry_after=getattr(error, "retry_after", None))
+    try:
+        return type(error)(summary)
+    except Exception:
+        return RuntimeError(summary)
+
+
 def _begin_immediate(db: Any) -> None:
     if db.conn.in_transaction:
         db.conn.commit()
@@ -461,8 +473,9 @@ def refresh_favorites(
         tracks = client.fetch_favorite_tracks()
     except Exception as error:
         failed_stamp = now or now_iso()
-        _mark_run_failed(db, run_id, _error_code(error), failed_stamp)
-        raise
+        code = _error_code(error)
+        _mark_run_failed(db, run_id, code, failed_stamp)
+        raise _safe_fetch_error(error, code) from None
     current_stamp = now or now_iso()
     if not refresh_run_heartbeat(db, run_id, now=current_stamp):
         raise FavoritesRunLost("favorites run is no longer running")

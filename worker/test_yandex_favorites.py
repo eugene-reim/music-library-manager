@@ -1,18 +1,30 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from catalog_core import CatalogDB
 from yandex_favorites import (
+    FavoritesRunLost,
+    FavoritesSyncInProgress,
     favorites_due,
     latest_favorites_run,
     normalize_favorites,
+    recover_stale_favorites_runs,
     refresh_favorites,
+    refresh_run_heartbeat,
     snapshot_hash,
 )
-from yandex_music_client import Track
+from yandex_music_client import (
+    Track,
+    YandexAuthError,
+    YandexProtocolError,
+    YandexRateLimitError,
+    YandexUnavailableError,
+)
 
 NOW1 = "2026-01-01T00:00:00+00:00"
 NOW2 = "2026-01-01T01:00:00+00:00"
@@ -94,6 +106,36 @@ class FavoritesEngineTests(unittest.TestCase):
             "VALUES(1, 1, 'Artist/Album/Song.flac', 'inbox/Song.flac', 'sha-file', X'00', 'flac', "
             "1000000, 44100, 16, 200.0, 2, 1, 'lossless_16_or_unknown', 'existing_library', ?)",
             (stamp,),
+        )
+        self.db.conn.commit()
+
+    def insert_sync_run(
+        self,
+        run_id,
+        *,
+        connection_id="default",
+        playlist_uuid=None,
+        status="running",
+        started_at=NOW1,
+        heartbeat_at=NOW1,
+        finished_at=None,
+        trigger_type="manual",
+    ):
+        self.db.conn.execute(
+            "INSERT INTO sync_run(id, connection_id, playlist_uuid, status, started_at, "
+            "heartbeat_at, finished_at, created_at, trigger_type) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                connection_id,
+                playlist_uuid,
+                status,
+                started_at,
+                heartbeat_at,
+                finished_at,
+                started_at,
+                trigger_type,
+            ),
         )
         self.db.conn.commit()
 
@@ -381,6 +423,345 @@ class FavoritesEngineTests(unittest.TestCase):
         self.assertEqual(row["first_seen_at"], NOW1)
         run = self.rows("SELECT diff_json FROM sync_run WHERE id=?", (second["run_id"],))[0]
         self.assertEqual(json.loads(run["diff_json"]), second)
+
+    def test_fetch_failures_are_mapped_safely_and_keep_previous_snapshot(self):
+        baseline = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Baseline")]),
+            now=NOW1,
+        )
+        baseline_run = self.rows("SELECT * FROM sync_run WHERE id=?", (baseline["run_id"],))[0]
+        baseline_items = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? ORDER BY position",
+            (baseline["run_id"],),
+        )
+        secret = "secret-token-value"
+        cases = [
+            (
+                YandexAuthError(f"{secret} raw-body"),
+                YandexAuthError,
+                "auth_error",
+                "Yandex Music authorization failed during favorites refresh.",
+            ),
+            (
+                YandexRateLimitError(f"{secret} raw-body"),
+                YandexRateLimitError,
+                "rate_limited",
+                "Yandex Music rate limit reached during favorites refresh.",
+            ),
+            (
+                YandexUnavailableError(f"{secret} raw-body"),
+                YandexUnavailableError,
+                "upstream_unavailable",
+                "Yandex Music service is temporarily unavailable during favorites refresh.",
+            ),
+            (
+                YandexProtocolError(f"{secret} raw-body"),
+                YandexProtocolError,
+                "protocol_error",
+                "Yandex Music returned an invalid favorites response.",
+            ),
+            (
+                RuntimeError(f"{secret} raw-body"),
+                RuntimeError,
+                "fetch_failed",
+                "Favorites refresh failed.",
+            ),
+        ]
+        for error, error_type, code, summary in cases:
+            with self.subTest(code=code):
+                before_ids = {row["id"] for row in self.rows("SELECT id FROM sync_run")}
+                with self.assertRaises(error_type) as caught:
+                    refresh_favorites(self.db, FakeFavoritesClient(error=error), now=NOW2)
+                self.assertNotIn(secret, str(caught.exception))
+                new_runs = [
+                    row for row in self.rows("SELECT * FROM sync_run") if row["id"] not in before_ids
+                ]
+                self.assertEqual(len(new_runs), 1)
+                run = new_runs[0]
+                self.assertEqual(run["status"], "failed")
+                self.assertEqual(run["error_code"], code)
+                self.assertEqual(run["error_summary"], summary)
+                self.assertEqual(run["finished_at"], NOW2)
+                self.assertEqual(self.rows("SELECT * FROM sync_item WHERE run_id=?", (run["id"],)), [])
+                self.assertNotIn(secret, json.dumps(run, ensure_ascii=False))
+                self.assertEqual(
+                    self.rows("SELECT * FROM sync_run WHERE id=?", (baseline["run_id"],))[0],
+                    baseline_run,
+                )
+                self.assertEqual(
+                    self.rows(
+                        "SELECT * FROM sync_item WHERE run_id=? ORDER BY position",
+                        (baseline["run_id"],),
+                    ),
+                    baseline_items,
+                )
+
+    def test_refresh_heartbeat_updates_running_run_before_and_after_fetch(self):
+        observed = []
+
+        def on_fetch(calls):
+            row = self.db.conn.execute(
+                "SELECT id, heartbeat_at FROM sync_run WHERE status='running'"
+            ).fetchone()
+            observed.append(row["heartbeat_at"])
+            self.db.conn.execute(
+                "UPDATE sync_run SET heartbeat_at=? WHERE id=?",
+                ("2000-01-01T00:00:00+00:00", row["id"]),
+            )
+            self.db.conn.commit()
+
+        with patch("yandex_favorites.now_iso", side_effect=[NOW1, NOW2]), patch(
+            "yandex_favorites.refresh_run_heartbeat",
+            wraps=refresh_run_heartbeat,
+        ) as heartbeat:
+            result = refresh_favorites(
+                self.db,
+                FakeFavoritesClient([make_track("101:201")], on_fetch=on_fetch),
+            )
+
+        self.assertEqual(observed, [NOW1])
+        self.assertEqual(heartbeat.call_count, 2)
+        self.assertEqual(
+            [item.kwargs["now"] for item in heartbeat.call_args_list],
+            [NOW1, NOW2],
+        )
+        run = self.rows("SELECT * FROM sync_run WHERE id=?", (result["run_id"],))[0]
+        self.assertEqual(run["started_at"], NOW1)
+        self.assertEqual(run["heartbeat_at"], NOW2)
+        self.assertEqual(run["finished_at"], NOW2)
+
+    def test_refresh_run_heartbeat_only_updates_running_runs(self):
+        finished = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201")]),
+            now=NOW1,
+        )
+        self.assertFalse(refresh_run_heartbeat(self.db, finished["run_id"], now=NOW2))
+        row = self.rows("SELECT heartbeat_at FROM sync_run WHERE id=?", (finished["run_id"],))[0]
+        self.assertEqual(row["heartbeat_at"], NOW1)
+        self.assertFalse(refresh_run_heartbeat(self.db, "sync_missing", now=NOW2))
+        self.insert_sync_run("sync_running", connection_id="other")
+        self.assertTrue(refresh_run_heartbeat(self.db, "sync_running", now=NOW2))
+        row = self.rows(
+            "SELECT status, heartbeat_at FROM sync_run WHERE id=?",
+            ("sync_running",),
+        )[0]
+        self.assertEqual(row["status"], "running")
+        self.assertEqual(row["heartbeat_at"], NOW2)
+
+    def test_recover_stale_favorites_runs_uses_heartbeat_then_started_at(self):
+        self.insert_sync_run(
+            "sync_stale_heartbeat",
+            connection_id="stale-heartbeat",
+            started_at=LEGACY_TIME,
+            heartbeat_at=NOW1,
+        )
+        self.insert_sync_run(
+            "sync_stale_started",
+            connection_id="stale-started",
+            started_at=NOW1,
+            heartbeat_at=None,
+        )
+        self.insert_sync_run(
+            "sync_recent_heartbeat",
+            connection_id="recent-heartbeat",
+            started_at=LEGACY_TIME,
+            heartbeat_at=NOW2,
+        )
+        self.insert_sync_run(
+            "sync_recent_started",
+            connection_id="recent-started",
+            started_at=NOW2,
+            heartbeat_at=None,
+        )
+        self.insert_sync_run(
+            "sync_playlist",
+            connection_id="playlist-connection",
+            playlist_uuid="pl-1",
+            started_at=NOW1,
+            heartbeat_at=None,
+        )
+
+        recovered = recover_stale_favorites_runs(
+            self.db,
+            now=NOW3,
+            stale_seconds=7200,
+        )
+
+        self.assertEqual(
+            {(item["run_id"], item["connection_id"]) for item in recovered},
+            {
+                ("sync_stale_heartbeat", "stale-heartbeat"),
+                ("sync_stale_started", "stale-started"),
+            },
+        )
+        for item in recovered:
+            self.assertEqual(item["status"], "failed")
+            self.assertEqual(item["error_code"], "interrupted")
+            self.assertEqual(
+                item["error_summary"],
+                "Favorites refresh was interrupted before completion.",
+            )
+        for run_id in ("sync_stale_heartbeat", "sync_stale_started"):
+            row = self.rows("SELECT * FROM sync_run WHERE id=?", (run_id,))[0]
+            self.assertEqual(row["status"], "failed")
+            self.assertEqual(row["error_code"], "interrupted")
+            self.assertEqual(row["error_summary"], "Favorites refresh was interrupted before completion.")
+            self.assertEqual(row["finished_at"], NOW3)
+            self.assertEqual(row["heartbeat_at"], NOW3)
+        for run_id, heartbeat in (
+            ("sync_recent_heartbeat", NOW2),
+            ("sync_recent_started", None),
+            ("sync_playlist", None),
+        ):
+            row = self.rows("SELECT * FROM sync_run WHERE id=?", (run_id,))[0]
+            self.assertEqual(row["status"], "running")
+            self.assertIsNone(row["finished_at"])
+            self.assertIsNone(row["error_code"])
+            self.assertEqual(row["heartbeat_at"], heartbeat)
+
+    def test_concurrent_refresh_rejected_and_unique_index_blocks_duplicates(self):
+        self.insert_sync_run(
+            "sync_active",
+            connection_id="default",
+            started_at=NOW1,
+            heartbeat_at=NOW1,
+        )
+        with self.assertRaises(FavoritesSyncInProgress):
+            refresh_favorites(
+                self.db,
+                FakeFavoritesClient([make_track("101:201")]),
+                now=NOW1,
+                stale_seconds=1800,
+            )
+        runs = self.rows(
+            "SELECT * FROM sync_run WHERE connection_id='default' AND playlist_uuid IS NULL"
+        )
+        self.assertEqual([row["id"] for row in runs], ["sync_active"])
+        self.assertEqual(runs[0]["status"], "running")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.insert_sync_run(
+                "sync_duplicate",
+                connection_id="default",
+                started_at=NOW1,
+                heartbeat_at=NOW1,
+            )
+        self.db.conn.rollback()
+
+    def test_stale_recovery_racing_late_worker_raises_run_lost_without_items(self):
+        baseline = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Baseline")]),
+            now=NOW1,
+        )
+        baseline_run = self.rows("SELECT * FROM sync_run WHERE id=?", (baseline["run_id"],))[0]
+        baseline_items = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? ORDER BY position",
+            (baseline["run_id"],),
+        )
+
+        def on_fetch(calls):
+            recovered = recover_stale_favorites_runs(
+                self.db,
+                now=NOW3,
+                stale_seconds=60,
+            )
+            self.assertEqual(len(recovered), 1)
+
+        with self.assertRaises(FavoritesRunLost):
+            refresh_favorites(
+                self.db,
+                FakeFavoritesClient([make_track("102:202")], on_fetch=on_fetch),
+                now=NOW2,
+            )
+
+        failed = self.rows(
+            "SELECT * FROM sync_run WHERE id<>? ORDER BY rowid DESC LIMIT 1",
+            (baseline["run_id"],),
+        )[0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error_code"], "interrupted")
+        self.assertEqual(failed["error_summary"], "Favorites refresh was interrupted before completion.")
+        self.assertEqual(failed["finished_at"], NOW3)
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_item WHERE run_id=?", (failed["id"],)),
+            [],
+        )
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_run WHERE id=?", (baseline["run_id"],))[0],
+            baseline_run,
+        )
+        self.assertEqual(
+            self.rows(
+                "SELECT * FROM sync_item WHERE run_id=? ORDER BY position",
+                (baseline["run_id"],),
+            ),
+            baseline_items,
+        )
+
+    def test_finalization_failure_rolls_back_and_marks_run_failed(self):
+        baseline = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Baseline")]),
+            now=NOW1,
+        )
+        baseline_run = self.rows("SELECT * FROM sync_run WHERE id=?", (baseline["run_id"],))[0]
+        baseline_items = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? ORDER BY position",
+            (baseline["run_id"],),
+        )
+        self.db.conn.execute(
+            "CREATE TRIGGER fail_sync_item BEFORE INSERT ON sync_item "
+            "BEGIN SELECT RAISE(ABORT, 'forced write failure'); END"
+        )
+        self.db.conn.commit()
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            refresh_favorites(
+                self.db,
+                FakeFavoritesClient([
+                    make_track("101:201", title="Baseline"),
+                    make_track("102:202", title="New"),
+                ]),
+                now=NOW2,
+            )
+
+        failed = self.rows(
+            "SELECT * FROM sync_run WHERE id<>? ORDER BY rowid DESC LIMIT 1",
+            (baseline["run_id"],),
+        )[0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error_code"], "snapshot_write_failed")
+        self.assertEqual(failed["error_summary"], "Favorites snapshot could not be stored.")
+        self.assertEqual(failed["finished_at"], NOW2)
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_item WHERE run_id=?", (failed["id"],)),
+            [],
+        )
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_run WHERE id=?", (baseline["run_id"],))[0],
+            baseline_run,
+        )
+        self.assertEqual(
+            self.rows(
+                "SELECT * FROM sync_item WHERE run_id=? ORDER BY position",
+                (baseline["run_id"],),
+            ),
+            baseline_items,
+        )
+        self.db.conn.execute("DROP TRIGGER fail_sync_item")
+        self.db.conn.commit()
+        retried = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([
+                make_track("101:201", title="Baseline"),
+                make_track("102:202", title="New"),
+            ]),
+            now=NOW3,
+        )
+        self.assertEqual(retried["status"], "succeeded")
+        self.assertEqual(retried["counts"]["active"], 2)
 
     def test_latest_run_due_and_validation(self):
         self.assertIsNone(latest_favorites_run(self.db))
