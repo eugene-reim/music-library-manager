@@ -1,33 +1,34 @@
-# Рабочие правила проекта
+# Project working rules
 
-## Назначение
+## Purpose
 
-Репозиторий развивает локальный сервис-помощник музыкальной библиотеки: каталогизация, проверка метаданных, контроль качества, синхронизация избранного Яндекс Музыки и веб-интерфейс.
+This repository develops a local assistant service for a music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-## Обязательные правила
+## Required rules
 
-- Источник истины по задачам и статусам: GitHub Issues и GitHub Project.
-- Не коммитить музыку, SQLite-базы, резервные копии, логи, токены, cookies и пользовательские отчёты.
-- Не выводить токены и содержимое секретов в логи, интерфейс, issue и pull request.
-- Не обходить авторизацию, лимиты доступа и DRM. Использовать только разрешённые источники и авторизованные API.
-- Не удалять уникальные версии записей и старую коллекцию без отдельного подтверждения пользователя.
-- Сохранять одну физическую копию записи, если пользователь явно не выбрал иное.
-- Не считать похожие название, исполнителя или отпечаток достаточным основанием для удаления версии.
-- Не перекодировать Lossy в Lossless и не завышать разрядность или частоту дискретизации.
-- Сохранять версии original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up и другие отдельными сущностями.
-- Удаление из избранного Яндекс Музыки не удаляет локальный файл.
-- Docker-сервисы продукта подключаются в существующий Compose-проект `media`, новые независимые стеки не создаются.
-- Изменения схемы каталога сопровождаются миграцией и проверкой существующей базы.
-- Перед существенными изменениями данных создаются резервные копии.
+- GitHub Issues and the GitHub Project are the source of truth for tasks and statuses.
+- Do not commit music, SQLite databases, backups, logs, tokens, cookies or user reports.
+- Do not print tokens or secret contents to logs, the interface, issues or pull requests.
+- Do not bypass authentication, access limits or DRM. Use only permitted sources and authorized APIs.
+- Do not delete unique recording versions or the old collection without explicit user confirmation.
+- Keep one physical copy of a recording unless the user explicitly chooses otherwise.
+- Do not treat similar titles, artists or fingerprints as sufficient grounds to delete a version.
+- Do not transcode Lossy to Lossless or inflate bit depth or sample rate.
+- Keep original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up and other versions as separate entities.
+- Removing a track from Yandex Music favorites does not delete the local file.
+- Product Docker services join the existing `media` Compose project; new independent stacks are not created.
+- Catalog schema changes require a migration and verification against the existing database.
+- Create backups before significant data changes.
 
-## Коммуникация и документация
+## Communication and documentation
 
-- Общение с пользователем на русском языке.
-- Не использовать эмодзи в коде и документации.
-- Не использовать длинное и среднее тире, заменять обычным дефисом.
+- Communicate with the user in Russian in chat.
+- Write the repository README, documentation, code comments and commits in English.
+- Do not use emojis in code or documentation.
+- Do not use em dashes or en dashes; use a plain hyphen.
 
-## Проверка перед завершением
+## Verification before completion
 
-- Запустить релевантные тесты и проверки.
-- Для изменений интерфейса или API проверить основной пользовательский сценарий.
-- Не заявлять о завершении без фактического результата проверки.
+- Run relevant tests and checks.
+- For interface or API changes, verify the main user scenario.
+- Do not claim completion without an actual verification result.

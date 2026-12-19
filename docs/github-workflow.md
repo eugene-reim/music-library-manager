@@ -1,44 +1,44 @@
 # GitHub workflow
 
-Рабочая доска: [Music Library Manager - Development](https://github.com/users/eugene-reim/projects/5).
+Working board: [Music Library Manager - Development](https://github.com/users/eugene-reim/projects/5).
 
-## Источник истины
+## Source of truth
 
-- GitHub Issues являются источником истины для задач и решений.
-- GitHub Project отражает статус, приоритет, milestone и последовательность работ.
-- Публичные issue и документация не должны содержать токены, cookies, приватные URL с ключами и персональные данные.
+- GitHub Issues are the source of truth for tasks and decisions.
+- GitHub Project reflects status, priority, milestone and work sequence.
+- Public issues and documentation must not contain tokens, cookies, private URLs with keys or personal data.
 
-## Поля проекта
+## Project fields
 
 - `Status`: Backlog, Waiting, Ready, In Progress, Verification, Done.
 - `Priority`: Critical, High, Normal, Low.
 - `Start date`, `Target date`.
-- Встроенные поля GitHub: Assignees, Labels, Milestone, Repository, Parent issue, Sub-issues progress.
+- Built-in GitHub fields: Assignees, Labels, Milestone, Repository, Parent issue, Sub-issues progress.
 
-## Представления
+## Views
 
-- Backlog: таблица задач со статусами Backlog и Ready.
-- Kanban: поток задач по статусам.
-- Roadmap: сроки и milestones.
-- Bug Tracker: задачи с меткой `bug`.
-- Release QA: задачи с меткой `status: needs-verification`.
-- History: закрытые задачи.
+- Backlog: task table for Backlog and Ready statuses.
+- Kanban: task flow by status.
+- Roadmap: dates and milestones.
+- Bug Tracker: tasks with the `bug` label.
+- Release QA: tasks with the `status: needs-verification` label.
+- History: closed tasks.
 
-## Статусы
+## Statuses
 
-- Backlog: задача сформулирована, но не готова к немедленной реализации.
-- Waiting: заблокирована внешним условием или решением.
-- Ready: достаточно контекста и критериев приемки для начала.
-- In Progress: реализация или проверка уже идёт.
-- Verification: реализация завершена, требуется проверка и приемка.
-- Done: критерии приемки подтверждены.
+- Backlog: the task is defined but not ready for immediate implementation.
+- Waiting: blocked by an external condition or decision.
+- Ready: enough context and acceptance criteria to start.
+- In Progress: implementation or verification is underway.
+- Verification: implementation is complete and requires review and acceptance.
+- Done: acceptance criteria are confirmed.
 
-## Приоритеты
+## Priorities
 
-- Critical: безопасность, сохранность данных или блокирующая архитектурная предпосылка.
-- High: обязательная работа текущего milestone.
-- Normal: плановая работа.
-- Low: улучшение, не влияющее на основной сценарий.
+- Critical: security, data safety or a blocking architectural prerequisite.
+- High: required work for the current milestone.
+- Normal: planned work.
+- Low: improvement outside the main scenario.
 
 ## Milestones
 
@@ -48,10 +48,10 @@
 - v0.4 - Web UI.
 - v1.0 - Production cutover.
 
-## Правила изменений
+## Change rules
 
-- Задача должна иметь понятный результат, критерии приемки и ограничения.
-- Изменения схемы данных требуют миграции и теста.
-- Секреты и runtime-данные не попадают в репозиторий и issues.
-- Production cutover Navidrome и Music Assistant выполняется только после подтверждённой сохранности библиотеки и согласования.
-- Удаление старой коллекции и уникальных записей не входит в автоматические задачи.
+- Every task must have a clear outcome, acceptance criteria and constraints.
+- Data schema changes require a migration and a test.
+- Secrets and runtime data must not enter the repository or issues.
+- Navidrome and Music Assistant production cutover happens only after verified library safety and approval.
+- Deleting the old collection and unique recordings is not part of automated tasks.

@@ -1,36 +1,36 @@
-# ADR 0002: границы API, фоновые jobs и владение данными
+# ADR 0002: API Boundaries, Background Jobs and Data Ownership
 
-## Статус
+## Status
 
-Принято для этапа основания.
+Accepted for the foundation stage.
 
-## Контекст
+## Context
 
-ADR 0001 зафиксировал стек: FastAPI, SQLite WAL, React, один Docker-образ с разными entrypoint и развёртывание в существующем Compose-проекте `media`. Нужно определить, какие компоненты отвечают за HTTP, файлы, каталог, внешние API, фоновые операции и аудит. Существующий `music-catalog` уже пишет в SQLite и тома `inbox`, `library`, `quarantine`, поэтому новая архитектура должна исключить одновременную запись и потерю данных при переходе.
+ADR 0001 fixed the stack: FastAPI, SQLite WAL, React, one Docker image with different entrypoints and deployment in the existing `media` Compose project. We need to define which components own HTTP, files, the catalog, external APIs, background operations and audit. The existing `music-catalog` already writes to SQLite and the `inbox`, `library`, `quarantine` volumes, so the new architecture must prevent concurrent writes and data loss during the transition.
 
-## Решение
+## Decision
 
-- Web/API и worker разделены по ответственности. Web/API обслуживает `/api/v1`, отдаёт read models и принимает команды. Worker единолично изменяет доменный каталог и файловые тома.
-- Команды, требующие файловых операций или внешних вызовов, оформляются как устойчивые jobs в SQLite. API создаёт job, ключ идемпотентности и событие аудита в одной короткой транзакции и возвращает `202 Accepted`.
-- Используется один SQLite-файл в WAL-режиме с логическим разделением владения таблицами. Доменные таблицы пишет worker; web/API читает их и пишет только команды, идемпотентность и входящий аудит. Отдельный брокер или вторая база для очереди не вводятся.
-- Worker забирает jobs атомарно с lease, повторяет только временные ошибки с экспоненциальной задержкой, а постоянные ошибки, ограничения источника и конфликты завершает с безопасной причиной. `audit_events` пополняется append-only без секретов.
-- Яндекс Музыка и MusicBrainz доступны только worker через адаптеры. Минимальный клиент Яндекс Музыки использует авторизованные API пользователя, учитывает лимиты и не обходит DRM или ограничения доступа. Токен читает только worker из внешнего secret-файла или окружения.
-- Файловый обмен идёт через тома `inbox`, `library`, `quarantine`. Producers пишут в `inbox` только завершённые файлы через временное имя и атомарное переименование. Worker перемещает файлы и ведёт каталог, причины карантина и историю.
-- Удаление из избранного Яндекс Музыки фиксируется как изменение намерения и не удаляет локальный файл. Уникальные версии и старая коллекция не удаляются автоматически.
-- Продукт разворачивается в существующем Compose-проекте `media` двумя сервисами из одного образа с разными entrypoint. Новый независимый Compose-стек не создаётся. Старый `music-catalog` остаётся единственным writer до отдельного согласованного перехода.
+- Web/API and worker are separated by responsibility. Web/API serves `/api/v1`, returns read models and accepts commands. Worker is the sole writer of the domain catalog and file volumes.
+- Commands requiring file operations or external calls become durable SQLite jobs. API creates the job, idempotency key and audit event in one short transaction and returns `202 Accepted`.
+- One SQLite file in WAL mode is used with logical table ownership. Domain tables are written by worker; web/API reads them and writes only commands, idempotency and incoming audit. No separate broker or second queue database is introduced.
+- Worker claims jobs atomically with a lease, retries only transient errors with exponential backoff, and finishes permanent errors, source restrictions and conflicts with a safe reason. `audit_events` is append-only without secrets.
+- Yandex Music and MusicBrainz are reachable only by worker through adapters. The minimal Yandex Music client uses the user's authorized APIs, respects limits and never bypasses DRM or access restrictions. Only worker reads the token from an external secret file or environment.
+- File exchange uses `inbox`, `library`, `quarantine` volumes. Producers write completed files to `inbox` only through a temporary name and atomic rename. Worker moves files and maintains the catalog, quarantine reasons and history.
+- Removing a track from Yandex Music favorites is recorded as an intent change and never deletes the local file. Unique versions and the old collection are not deleted automatically.
+- The product deploys to the existing `media` Compose project as two services from one image with different entrypoints. No new independent Compose stack is created. The old `music-catalog` remains the sole writer until a separately approved transition.
 
-## Рассмотренные варианты
+## Considered Alternatives
 
-- Прямая запись каталога и файлов из web/API. Отклонено: смешивает HTTP и долгие операции, создаёт гонки с worker при работе с SQLite и файлами.
-- Отдельная внешняя очередь или брокер. Отклонено: усложняет локальное развёртывание и не даёт преимуществ для одного узла. SQLite с lease и уникальными ключами достаточен для объёма домашней библиотеки.
-- Отдельный микросервис Яндекс Музыки. Отклонено: добавляет сетевую границу, ещё один секрет и контейнер без пользы для локального продукта. Адаптер как библиотека worker сохраняет изоляцию токена и внешних вызовов.
-- Новая отдельная база только для jobs. Отклонено: потребовала бы согласования состояния между двумя хранилищами. Один SQLite с разделением владения таблицами проще для транзакций и резервного копирования.
+- Direct catalog and file writes from web/API. Rejected: mixes HTTP with long operations and creates races with worker on SQLite and files.
+- A separate external queue or broker. Rejected: complicates local deployment and offers no benefit for a single node. SQLite with leases and unique keys is sufficient for a home library workload.
+- A separate Yandex Music microservice. Rejected: adds a network boundary, another secret and a container without benefit for a local product. An adapter library inside worker keeps token isolation and external calls contained.
+- A new database only for jobs. Rejected: requires reconciling state across two stores. One SQLite database with logical table ownership is simpler for transactions and backups.
 
-## Последствия
+## Consequences
 
-- HTTP-ответы остаются быстрыми; долгие импорт, синхронизация и загрузка выполняются worker.
-- UI обязан работать с асинхронными командами: `202`, `job_id`, опрос или обновление статуса, обработка `409` и `412`.
-- Повторные запросы и повторное выполнение jobs идемпотентны; частичные сбои восстанавливаются по состоянию каталога и файлов.
-- Все изменения схемы требуют миграции Alembic, резервной копии и проверки существующей базы.
-- Нельзя запускать новый worker параллельно с текущим `music-catalog` на одних томах и базе. Нужен отдельный план миграции, остановки старого writer, резервной копии и проверки после переключения.
-- Детальные endpoints, типы jobs, формат ошибок, retry и матрица владения зафиксированы в [docs/api-contracts.md](../api-contracts.md).
+- HTTP responses stay fast; long import, synchronization and download operations run in worker.
+- The UI must handle asynchronous commands: `202`, `job_id`, status polling or updates, and `409`/`412` responses.
+- Repeated requests and job executions are idempotent; partial failures recover from catalog and file state.
+- Every schema change requires an Alembic migration, backup and verification against the existing database.
+- The new worker must not run in parallel with the existing `music-catalog` on the same volumes and database. Migration requires a separate plan, stopping the old writer, backup and post-switch verification.
+- Detailed endpoints, job types, error format, retry and ownership matrix are defined in [docs/api-contracts.md](../api-contracts.md).

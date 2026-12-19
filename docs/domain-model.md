@@ -1,121 +1,121 @@
-# Доменная модель
+# Domain Model
 
-## Основные сущности
+## Core Entities
 
-- `artist`: исполнитель, в том числе с MusicBrainz ID.
-- `recording_artist`: связь записи с исполнителем, роль primary/featured/remixer/composer и порядок.
-- `work`: произведение или базовая композиция без привязки к конкретной версии.
-- `recording`: конкретная версия записи.
-- `release`: альбом, сингл, EP, сборник или саундтрек.
-- `release_track`: позиция записи в релизе, диск и номер трека.
-- `audio_file` (`files`): физический файл в библиотеке или очередь его обработки.
-- `source`: источник загрузки, ссылка, формат и доказательство доступности без секретов.
-- `quality_upgrade`: кандидат на замену Lossy-файла лучшей версией.
-- `review_item` (`review_queue`): запись, требующая решения пользователя.
-- `import_history`: журнал импорта, ошибок и повторов.
-- `sync_run`, `sync_item`: история синхронизации с Яндекс Музыкой и состояние отсутствующих треков.
+- `artist`: performer, including a MusicBrainz ID.
+- `recording_artist`: relationship between a recording and an artist with role primary/featured/remixer/composer and position.
+- `work`: composition or base work independent of a specific version.
+- `recording`: a specific version of a recording.
+- `release`: album, single, EP, compilation or soundtrack.
+- `release_track`: position of a recording in a release, disc and track number.
+- `audio_file` (`files`): physical file in the library or its processing queue.
+- `source`: download source, link, format and availability evidence without secrets.
+- `quality_upgrade`: candidate for replacing a Lossy file with a better version.
+- `review_item` (`review_queue`): record requiring a user decision.
+- `import_history`: import, error and retry log.
+- `sync_run`, `sync_item`: Yandex Music synchronization history and state of missing tracks.
 
-## Операционные сущности
+## Operational Entities
 
-Эти сущности не являются музыкальным доменом, но входят в ту же SQLite-базу и обеспечивают контракт [API и jobs](api-contracts.md).
+These entities are not part of the music domain, but live in the same SQLite database and implement the [API and jobs contract](api-contracts.md).
 
-- `job`: устойчивая фоновая команда или задание worker с типом, состоянием, попытками, lease и идемпотентным ключом.
-- `job_attempt`: попытка выполнения job, безопасная ошибка, время начала и завершения.
-- `job_event`: журнал переходов состояния job для диагностики.
-- `idempotency_key`: ключ изменяющего HTTP-запроса, хеш тела и сохранённый ответ.
-- `audit_event`: append-only журнал пользовательских и системных действий без токенов и секретов.
-- `settings`: только несекретные параметры развёртывания и предпочтения; секреты хранятся вне базы.
+- `job`: durable background command or worker task with type, state, attempts, lease and idempotency key.
+- `job_attempt`: job execution attempt, safe error, start and completion time.
+- `job_event`: job state transition log for diagnostics.
+- `idempotency_key`: mutating HTTP request key, body hash and stored response.
+- `audit_event`: append-only user and system action log without tokens or secrets.
+- `settings`: non-secret deployment parameters and preferences only; secrets live outside the database.
 
-## Владение и изменение
+## Ownership and Mutation
 
-- Доменные таблицы каталога на запись принадлежат worker. Web/API читает их для запросов и не изменяет напрямую.
-- Web/API создаёт входящие `job`, `idempotency_key` и события аудита пользовательских команд.
-- Worker атомарно забирает job, обновляет её состояние, попытки и события, изменяет доменный каталог и файловые тома.
-- `audit_event` только добавляется. API не удаляет и не переписывает аудит.
-- Файловые тома `inbox`, `library`, `quarantine` изменяет только worker. Внешние producers пишут только завершённые файлы в `inbox` через временное имя.
-- Секрет Яндекс Музыки читает только worker-адаптер; он не хранится в SQLite, не возвращается API и не попадает в аудит.
+- Catalog domain tables are owned by worker for writing. Web/API reads them for queries and does not modify them directly.
+- Web/API creates incoming `job`, `idempotency_key` and audit records for user commands.
+- Worker claims jobs atomically, updates job state, attempts and events, and modifies the domain catalog and file volumes.
+- `audit_event` is append-only. The API does not delete or rewrite audit.
+- Only worker modifies `inbox`, `library` and `quarantine` file volumes. External producers write only completed files to `inbox` via a temporary name.
+- Only the worker adapter reads the Yandex Music secret; it is not stored in SQLite, returned by API or written to audit.
 
-## Инварианты версий
+## Version Invariants
 
-- Одна запись может иметь только одну активную физическую копию.
-- Версия определяется не только названием: учитываются `version_type`, `version_flags`, `version_key`, длительность, исполнитель, альбом и отпечаток.
-- `original`, `remix`, `acoustic`, `remaster`, `instrumental`, `live`, `radio_edit`, `extended`, `slowed`, `sped_up` и другие варианты не склеиваются автоматически.
-- Похожий Chromaprint или название при несовпадении версии отправляет запись в `review`, а не на удаление.
-- Точный дубликат по SHA256 не импортируется.
-- Точный акустический дубликат той же версии не создаёт вторую физическую копию.
-- Ручное подтверждение сохраняет выбранные метаданные и причину решения.
-- Обновление качества сохраняет `recording`, историю и связи с источником.
-- Замена файла переводит старый файл в статус `replaced` со ссылкой `replaced_by_file_id`; удаление старой физической копии требует отдельного подтверждения пользователя.
+- A recording can have only one active physical copy.
+- A version is not determined by title alone: `version_type`, `version_flags`, `version_key`, duration, artist, album and fingerprint are considered.
+- `original`, `remix`, `acoustic`, `remaster`, `instrumental`, `live`, `radio_edit`, `extended`, `slowed`, `sped_up` and other variants are never merged automatically.
+- A similar Chromaprint or title with a version mismatch sends the record to `review`, never to deletion.
+- An exact SHA256 duplicate is not imported.
+- An exact acoustic duplicate of the same version creates no second physical copy.
+- Manual confirmation preserves selected metadata and the decision reason.
+- Quality upgrades preserve `recording`, history and source links.
+- Replacing a file moves the old file to `replaced` status with a `replaced_by_file_id` link; deleting the old physical copy requires separate user confirmation.
 
-## Состояния основных сущностей
+## States of Core Entities
 
 ### Review
 
-- `pending`: запись ожидает решения.
-- `queued`: решение принято и передано worker, ожидается применение.
-- `resolved`: запись импортирована после подтверждения или ручной обработки.
-- `rejected`: пользователь отклонил запись; файл не удаляется.
-- `failed`: применение решения не удалось; причина сохраняется в истории и аудите.
+- `pending`: record awaits a decision.
+- `queued`: decision accepted and handed to worker, application pending.
+- `resolved`: record imported after confirmation or manual processing.
+- `rejected`: user rejected the record; file is not deleted.
+- `failed`: decision application failed; reason is stored in history and audit.
 
-Переходы review идут только через job `review.apply` или результат автоматической обработки. Команда из API содержит `revision`/`If-Match`; повтор по устаревшему состоянию отклоняется, а конфликт версий отправляет запись на проверку.
+Review transitions happen only through a `review.apply` job or automatic processing result. API commands carry `revision`/`If-Match`; a repeat with stale state is refused, and a version conflict sends the record to review.
 
-### Файл
+### File
 
-- `active`: единственная активная физическая копия записи.
-- `replaced`: файл заменён лучшей версией, связь сохранена через `replaced_by_file_id`.
-- `missing`: файл отсутствует на томе, требуется сверка `library.reconcile`.
+- `active`: the single active physical copy of the recording.
+- `replaced`: file replaced by a better version, relationship preserved via `replaced_by_file_id`.
+- `missing`: file absent from the volume, `library.reconcile` required.
 
-Автоматическое удаление уникальной версии, старой коллекции или Lossy-файла при улучшении качества запрещено.
+Automatic deletion of unique versions, the old collection or a Lossy file during quality upgrade is forbidden.
 
 ### Job
 
-- `queued`: ожидает выполнения.
-- `running`: захвачена worker с lease.
-- `succeeded`: выполнена.
-- `failed_retryable`: временная ошибка, запланирован повтор после `next_run_at`.
-- `failed_terminal`: постоянная ошибка или исчерпан лимит попыток.
-- `cancelled`: отменена до выполнения.
+- `queued`: awaiting execution.
+- `running`: claimed by worker with a lease.
+- `succeeded`: completed.
+- `failed_retryable`: temporary error, retry scheduled after `next_run_at`.
+- `failed_terminal`: permanent error or attempts exhausted.
+- `cancelled`: cancelled before execution.
 
-Для одного `review_id`, `sync_item_id`, активного файла или записи запрещены параллельные конфликтующие jobs. Повтор после сбоя обязан проверить уже достигнутое состояние по `sha256` и идентификаторам сущностей.
+Conflicting jobs cannot run in parallel for the same `review_id`, `sync_item_id`, active file or recording. A retry after failure must check completed state by `sha256` and entity identifiers.
 
-### Синхронизация
+### Synchronization
 
-- `sync_run`: запуск синхронизации со статусом, временем и счётчиками.
-- `sync_item`: результат сопоставления одного избранного трека: наличие в библиотеке, отсутствие, неуверенное совпадение, недоступность источника или удаление из избранного.
-- Удаление из избранного фиксируется как `removed_from_favorites` и не меняет статус локального файла.
-- Отсутствующий трек может быть передан в `source.fetch` только для разрешённого источника и только после проверки, что файл ещё не присутствует в каталоге.
+- `sync_run`: synchronization run with status, time and counters.
+- `sync_item`: result of matching one favorite track: present in library, missing, uncertain match, source unavailable or removed from favorites.
+- Removal from favorites is recorded as `removed_from_favorites` and does not change the local file status.
+- A missing track can enter `source.fetch` only for a permitted source and only after verifying the file is not already in the catalog.
 
-## Метаданные артистов
+## Artist Metadata
 
-- Несколько исполнителей хранятся связями, а не копированием файла по папкам каждого артиста.
-- Исполнитель трека и исполнитель альбома различаются.
-- Для сборников допускается отдельный album artist и признак compilation.
-- В тегах файла должны быть значения, совместимые с Navidrome и Music Assistant.
+- Multiple artists are stored through relationships, not by copying files into per-artist folders.
+- Track artist and album artist are distinct.
+- Compilations may have a separate album artist and compilation flag.
+- File tags must be compatible with Navidrome and Music Assistant.
 
-## Пути и раскладка
+## Paths and Layout
 
-- Папка альбома объединяет треки одного релиза и года.
-- Одиночный трек без релиза размещается как сингл.
-- Спорные метаданные не должны автоматически менять путь уникальной записи.
-- Перемещение существующих файлов выполняется только после проверки и с обновлением путей в каталоге.
-- В API и аудите используются относительные логические пути томов, без абсолютных путей хоста.
+- An album folder groups tracks of one release and year.
+- A standalone track without a release is laid out as a single.
+- Questionable metadata must not automatically change the path of a unique recording.
+- Moving existing files happens only after verification and with path updates in the catalog.
+- API and audit use relative logical volume paths, without absolute host paths.
 
-## Качество
+## Quality
 
-Приоритет:
+Priority:
 
-1. 24-битный Lossless.
-2. 16-битный Lossless.
-3. MP3 320 кбит/с.
-4. Другой доступный Lossy.
+1. 24-bit Lossless.
+2. 16-bit Lossless.
+3. MP3 320 kbps.
+4. Another available Lossy.
 
-Для каждого файла сохраняются кодек, битрейт, частота, разрядность, длительность, SHA256, Chromaprint, источник и статус улучшения. Перекодировка Lossy в Lossless и завышение параметров запрещены. Кандидат улучшения содержит ссылку на разрешённый источник, если она известна.
+Each file stores codec, bitrate, sample rate, bit depth, duration, SHA256, Chromaprint, source and upgrade status. Transcoding Lossy to Lossless and inflating parameters are forbidden. An upgrade candidate stores a permitted source link when known.
 
-## Синхронизация
+## Synchronization
 
-- Локальный каталог является источником истины для файлов.
-- Избранное Яндекс Музыки является источником намерения пользователя.
-- Связь устанавливается по стабильному идентификатору Яндекс Музыки, ISRC, метаданным и отпечатку с уровнем уверенности.
-- Неуверенное совпадение попадает в очередь проверки.
-- Удаление из избранного не удаляет локальный файл.
-- Ошибки и ограничения источника сохраняются в истории синхронизации и аудите без токенов и секретов.
+- The local catalog is the source of truth for files.
+- Yandex Music favorites are the source of user intent.
+- Matching uses the stable Yandex Music identifier, ISRC, metadata and fingerprint with a confidence level.
+- Uncertain matches go to the review queue.
+- Removal from favorites does not delete the local file.
+- Source errors and restrictions are stored in synchronization history and audit without tokens or secrets.
