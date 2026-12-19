@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -553,6 +553,8 @@ CREATE INDEX IF NOT EXISTS idx_jobs_review ON jobs(review_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_review_apply ON jobs(review_id)
     WHERE type='review.apply' AND status IN ('queued', 'running');
+CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_ingest_snapshot ON jobs(entity_id)
+    WHERE type='ingest.process' AND status IN ('queued', 'running', 'failed_retryable');
 CREATE TABLE IF NOT EXISTS job_attempts (
     id INTEGER PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -605,6 +607,20 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_events(entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_events(occurred_at);
 CREATE INDEX IF NOT EXISTS idx_audit_job ON audit_events(job_id);
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    worker_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('idle', 'running', 'stopped')),
+    current_job_id TEXT,
+    current_job_type TEXT,
+    last_success_job_id TEXT,
+    last_success_job_type TEXT,
+    last_success_at TEXT,
+    last_error_code TEXT,
+    last_error_summary TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 YANDEX_PLAYLIST_SCHEMA = """
