@@ -431,6 +431,7 @@ def process_file(path, db):
                         details={"existing_file": duplicate["path"], "existing_file_id": duplicate["id"]}, add_review=False)
         return
     override = db.get_override(digest)
+    original_version = classify_version(parsed.get("title") or "")
     if override:
         om = override["metadata"]
         title = str(om.get("title") or title).strip()
@@ -495,8 +496,8 @@ def process_file(path, db):
             "disc": om.get("disc"),
         }
         decision = manual_override_decision(
-            {**parsed, "title": title, "artist_display": artist, "album": album},
-            version,
+            parsed,
+            original_version,
             audio["duration"],
             om,
         )

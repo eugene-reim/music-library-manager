@@ -38,7 +38,6 @@ def make_release(
             "primary-type": primary_type,
             "secondary-types": secondary_types or [],
         },
-        "artist-credit": [{"name": artist, "artist": {"id": "release-artist-1"}}],
         "media": [{
             "position": disc_number,
             "track": [{

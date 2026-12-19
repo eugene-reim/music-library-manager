@@ -254,6 +254,11 @@ def _compare_tags(metadata, recording, release, duration):
         }
     else:
         release_names = _release_artist_names(selected_release)
+        if release_names:
+            release_display = _artist_display(selected_release)
+        else:
+            release_names = _credit_names(recording)
+            release_display = _artist_display(recording)
         albumartist_ok = (
             artists_match(input_albumartist, release_names)
             or norm_text(" ".join(release_names)) == norm_text(input_albumartist)
@@ -261,7 +266,7 @@ def _compare_tags(metadata, recording, release, duration):
         comparisons["albumartist"] = {
             "status": "match" if albumartist_ok else "conflict",
             "input": input_albumartist,
-            "candidate": _artist_display(selected_release),
+            "candidate": release_display,
         }
         if not albumartist_ok:
             reasons.append("tag_mismatch:albumartist")

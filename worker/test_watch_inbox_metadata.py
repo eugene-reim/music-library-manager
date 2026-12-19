@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import watch_inbox
-from catalog_core import CatalogDB
+from catalog_core import CatalogDB, classify_version
 
 
 def make_release(**overrides):
@@ -22,7 +22,6 @@ def make_release(**overrides):
             "primary-type": "Album",
             "secondary-types": [],
         },
-        "artist-credit": [{"name": "Artist", "artist": {"id": "release-artist-1"}}],
         "media": [{
             "position": 1,
             "track": [{"title": "Song", "length": 200000, "number": "1"}],
@@ -212,11 +211,11 @@ class WatchInboxMetadataTests(unittest.TestCase):
             {
                 "artist": "Artist",
                 "title": "Override Song",
-                "album": "Album",
-                "albumartist": "Artist",
-                "track": "1",
-                "disc": "1",
-                "date": "2020",
+                "album": "Override Album",
+                "albumartist": "Override Album Artist",
+                "track": "7",
+                "disc": "2",
+                "date": "2021",
             },
         )
         self._patch("musicbrainz_lookup", side_effect=AssertionError("manual override must not call MusicBrainz"))
@@ -233,7 +232,118 @@ class WatchInboxMetadataTests(unittest.TestCase):
         self.assertEqual(decision["reason_code"], "manual_override")
         self.assertTrue(decision["decided_at"].endswith("+00:00"))
         self.assertEqual(decision["evidence"]["override"]["title"], "Override Song")
+        original_input = decision["evidence"]["input"]
+        self.assertEqual(original_input["title"], "Override Song")
+        self.assertEqual(original_input["album"], "Album")
+        self.assertEqual(original_input["albumartist"], "Artist")
+        self.assertEqual(original_input["track"], "1/10")
+        self.assertEqual(original_input["disc"], "1/1")
+        self.assertEqual(original_input["date"], "2020")
+        self.assertEqual(decision["evidence"]["override"]["album"], "Override Album")
+        self.assertEqual(decision["evidence"]["override"]["albumartist"], "Override Album Artist")
+        self.assertEqual(decision["evidence"]["override"]["track"], "7")
+        self.assertEqual(decision["evidence"]["override"]["disc"], "2")
+        self.assertEqual(decision["evidence"]["override"]["date"], "2021")
         self.assertEqual(self.db.conn.execute("SELECT confidence FROM recordings").fetchone()[0], "manual_review")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    def _seed_existing_file(self, sha256):
+        meta = {
+            "title": "Song",
+            "artist_display": "Artist",
+            "artists": [{"name": "Artist", "role": "primary", "musicbrainz_id": None}],
+            "album": None,
+            "albumartist": None,
+            "release_date": None,
+            "release_type": None,
+            "compilation": False,
+            "mb_recording_id": None,
+            "mb_release_id": None,
+            "mb_releasegroupid": None,
+            "isrc": None,
+            "track": None,
+            "disc": None,
+        }
+        version = classify_version("Song")
+        file_info = {
+            "path": "Artist/Song.flac",
+            "source_path": "Artist/Song.flac",
+            "sha256": sha256,
+            "fingerprint": b"\x01\x00\x00\x00" * 100,
+            "codec": "flac",
+            "bitrate": 1000000,
+            "sample_rate": 44100,
+            "bit_depth": 16,
+            "duration": 200.0,
+            "quality_rank": 2,
+            "lossless": True,
+            "quality_label": "lossless_16_or_unknown",
+            "source_type": "existing_library",
+            "source_url": None,
+        }
+        return self.db.record_import(meta, version, file_info, confidence="seeded_library")
+
+    def test_musicbrainz_unavailable_leaves_file_in_inbox_for_retry(self):
+        self._patch("musicbrainz_lookup", side_effect=watch_inbox.MusicBrainzUnavailable("down"))
+        self._patch("import_via_beets", side_effect=AssertionError("unavailable match must not import"))
+        watch_inbox._seen[str(self.path)] = ((1, 1), 0)
+        self.addCleanup(watch_inbox._seen.clear)
+
+        self._process()
+
+        self.assertTrue(self.path.is_file())
+        self.assertNotIn(str(self.path), watch_inbox._seen)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
+
+    def test_decode_failure_quarantines_file(self):
+        self._patch("validate_audio", side_effect=RuntimeError("decode failed: corrupt"))
+
+        self._process()
+
+        self.assertFalse(self.path.exists())
+        quarantined = self.quarantine / "decode_failed" / self.path.name
+        self.assertTrue(quarantined.is_file())
+        row = self.db.conn.execute("SELECT reason FROM review_queue").fetchone()
+        self.assertEqual(row["reason"], "decode_failed")
+        history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "decode_failed")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+    def test_missing_metadata_quarantines_file(self):
+        self.path = self.inbox / "Song.flac"
+        self.path.write_bytes(b"audio-bytes")
+        self.audio["tags"] = {}
+
+        self._process()
+
+        self.assertTrue((self.quarantine / "missing_metadata" / "Song.flac").is_file())
+        row = self.db.conn.execute("SELECT reason FROM review_queue").fetchone()
+        self.assertEqual(row["reason"], "missing_metadata")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+    def test_exact_duplicate_quarantines_without_review(self):
+        self._seed_existing_file(self.digest)
+        self._patch("import_via_beets", side_effect=AssertionError("duplicate must not import"))
+
+        self._process()
+
+        self.assertTrue((self.quarantine / "duplicate_exact" / self.path.name).is_file())
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
+        history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "duplicate_exact")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+
+    def test_acoustic_duplicate_quarantines_without_review(self):
+        self._seed_existing_file("b" * 64)
+        self._patch("import_via_beets", side_effect=AssertionError("duplicate must not import"))
+
+        self._process()
+
+        self.assertTrue((self.quarantine / "duplicate_acoustic" / self.path.name).is_file())
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
+        history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "duplicate_acoustic")
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
 
 
