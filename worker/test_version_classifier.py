@@ -9,7 +9,7 @@ class EnglishVersionClassifierTests(unittest.TestCase):
         self.assertEqual(result["version_type"], version_type, title)
         self.assertEqual(result["base_title"], base_title, title)
         if flags is not None:
-            self.assertTrue(set(flags).issubset(set(result["flags"])), (title, result))
+            self.assertEqual(sorted(result["flags"]), sorted(flags), (title, result))
 
     def test_normal_titles_are_not_classified_as_versions(self):
         for title in (
@@ -25,6 +25,13 @@ class EnglishVersionClassifierTests(unittest.TestCase):
             self.assertEqual(classify_version(title)["version_type"], "original", title)
             self.assertEqual(classify_version(title)["flags"], [], title)
 
+    def test_parenthetical_normal_words_are_not_classified_or_stripped(self):
+        for title in ("Song (Alive)", "Song (Discovery)", "Song (Recover)", "Song (Каверзный случай)"):
+            result = classify_version(title)
+            self.assertEqual(result["version_type"], "original", title)
+            self.assertEqual(result["flags"], [], title)
+            self.assertEqual(result["base_title"], title, title)
+
     def test_bracketed_and_dashed_ambiguous_markers_are_versions(self):
         self.assert_version("Song (Acoustic)", "acoustic", "Song", ["acoustic"])
         self.assert_version("Song - Acoustic", "acoustic", "Song", ["acoustic"])
@@ -36,7 +43,7 @@ class EnglishVersionClassifierTests(unittest.TestCase):
         self.assert_version("Song - Remastered 2011", "remaster", "Song", ["remaster"])
         self.assert_version("Song (Cover)", "cover", "Song", ["cover"])
 
-    def test_version_word_context_is_classified(self):
+    def test_version_word_context_is_classified_and_stripped(self):
         for title, expected_type, expected_flag in (
             ("Song Acoustic Version", "acoustic", "acoustic"),
             ("Song Live Version", "live", "live"),
@@ -45,7 +52,18 @@ class EnglishVersionClassifierTests(unittest.TestCase):
         ):
             result = classify_version(title)
             self.assertEqual(result["version_type"], expected_type, title)
-            self.assertIn(expected_flag, result["flags"], title)
+            self.assertEqual(result["flags"], [expected_flag], title)
+            self.assertEqual(result["base_title"], "Song", title)
+
+    def test_trailing_markers_and_unicode_dashes_are_stripped(self):
+        cases = (
+            ("Song Remastered 2011", "remaster", "Song", ["remaster"]),
+            ("Song Slowed", "slowed", "Song", ["slowed"]),
+            ("Song \u2013 Live", "live", "Song", ["live"]),
+            ("Song \u2014 Live", "live", "Song", ["live"]),
+        )
+        for title, expected_type, expected_base, expected_flags in cases:
+            self.assert_version(title, expected_type, expected_base, expected_flags)
 
     def test_unambiguous_english_markers_are_classified(self):
         self.assert_version("Vertigo (AK Remix)", "remix", "Vertigo", ["remix"])
@@ -66,7 +84,7 @@ class RussianVersionClassifierTests(unittest.TestCase):
         self.assertEqual(result["version_type"], version_type, title)
         self.assertEqual(result["base_title"], base_title, title)
         if flags is not None:
-            self.assertTrue(set(flags).issubset(set(result["flags"])), (title, result))
+            self.assertEqual(sorted(result["flags"]), sorted(flags), (title, result))
 
     def test_normal_russian_titles_are_not_classified_as_versions(self):
         for title in (
@@ -92,6 +110,7 @@ class RussianVersionClassifierTests(unittest.TestCase):
         self.assert_version("Песня (Ускоренная)", "sped_up", "Песня", ["sped_up"])
         self.assert_version("Песня (Ремастер 2020)", "remaster", "Песня", ["remaster"])
         self.assert_version("Песня (Расширенная версия)", "extended", "Песня", ["extended"])
+        self.assert_version("Песня Расширенная версия", "extended", "Песня", ["extended"])
         self.assert_version("Песня (Кавер-версия)", "cover", "Песня", ["cover"])
         self.assert_version("Песня (Акустика, slowed)", "slowed", "Песня", ["acoustic", "slowed"])
 

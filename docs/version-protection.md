@@ -17,7 +17,7 @@ Unambiguous markers are recognized directly, for example `Remix`, `Slowed`, `Spe
 
 Normal titles stay `original`: `Live Fast`, `Live Without a System`, `Cover Me`, `Under Cover`, `Acoustic Hearts`, `Extended Family`, `Instrumental Love`, `Концерт для скрипки`, `Акустический дождь`, `Живой город`, `Расширенный горизонт`, `Каверзный случай`, `Ремастер любви`.
 
-Bracketed and dashed markers are removed from `base_title`; e.g. `Апрель (акустика)` becomes `Апрель`, `REVENGE - Super Slowed` becomes `REVENGE`.
+Markers in brackets, after ASCII, en or em dashes, next to version words, or with a trailing year at title end are removed from `base_title`; e.g. `Апрель (акустика)` becomes `Апрель`, `REVENGE - Super Slowed` becomes `REVENGE`, `Song Acoustic Version` becomes `Song`, `Песня Расширенная версия` becomes `Песня` and `Song - Live` with any dash becomes `Song`. Normal parenthetical words such as `Song (Alive)` or `Song (Discovery)` are not markers and stay unchanged.
 
 ## Version key
 

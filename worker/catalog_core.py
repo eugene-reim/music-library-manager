@@ -36,7 +36,7 @@ def _direct_marker(term):
 
 def _contextual_marker(term):
     return (
-        rf"[\(\[][^)\]]*(?:{term})[^)\]]*[\)\]]"
+        rf"[\(\[][^)\]]*(?<!\w)(?:{term})(?!\w)[^)\]]*[\)\]]"
         rf"|\s[-\u2013\u2014]\s*(?:\d{{4}}\s+)?(?:{term})(?:\s+\d{{4}})?\b"
         rf"|(?:^|\s)(?:{term})(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS}\b"
         rf"|(?:^|\s){VERSION_CONTEXT_WORDS}(?:\s*[- ]\s*|\s+)(?:{term})\b"
@@ -88,6 +88,18 @@ VERSION_SEGMENT_PATTERNS = [
     (name, _direct_marker(term) if mode == "direct" else _segment_marker(term))
     for name, term, mode in VERSION_TERMS
 ]
+VERSION_SUFFIX_PATTERNS = []
+for _name, _term, _mode in VERSION_TERMS:
+    if _mode == "direct":
+        VERSION_SUFFIX_PATTERNS.append(rf"\s*(?<!\w)(?:{_term})(?!\w)(?:\s+\d{{4}})?\s*$")
+    else:
+        VERSION_SUFFIX_PATTERNS.append(
+            rf"\s+(?:{_term})(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS}\b\s*$"
+        )
+        VERSION_SUFFIX_PATTERNS.append(
+            rf"\s+{VERSION_CONTEXT_WORDS}(?:\s*[- ]\s*|\s+)(?:{_term})\b\s*$"
+        )
+        VERSION_SUFFIX_PATTERNS.append(rf"\s+(?:{_term})\s+\d{{4}}\s*$")
 
 
 def now_iso():
@@ -177,10 +189,12 @@ def _strip_markers(text):
             lambda match: "" if _marker_present(match.group(0)) else match.group(0),
             result,
         )
-        parts = re.split(r"(\s+-\s+)", updated)
+        parts = re.split(r"(\s+[-\u2013\u2014]\s+)", updated)
         while len(parts) >= 3 and _marker_present(parts[-1], standalone=True):
             parts = parts[:-2]
         updated = "".join(parts).strip()
+        for pattern in VERSION_SUFFIX_PATTERNS:
+            updated = re.sub(pattern, "", updated, flags=re.IGNORECASE).strip()
         if updated == result:
             break
         result = updated
