@@ -9,21 +9,85 @@ import numpy as np
 
 SCHEMA_VERSION = 2
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
-VERSION_PATTERNS = [
-    ("slowed", r"\bslowed(?:\s+down)?\b|\bslowed\s*\+\s*reverb\b"),
-    ("sped_up", r"\bsped[- ]?up\b|\bspeed(?:ed)?[- ]?up\b|\bnightcore\b"),
-    ("remix", r"\bremix\b|\brmx\b|\bbootleg\b|\bmashup\b|\bflip\b|\brework\b"),
-    ("acoustic", r"\bacoustic\b|\bunplugged\b"),
-    ("instrumental", r"\binstrumental\b|\bkaraoke\b"),
-    ("live", r"[\(\[]\s*live\b|\blive\s+(?:at|from|in|version|recording|session|concert)\b|\s[-\u2013\u2014]\s*live\b|\bconcert\b"),
-    ("radio_edit", r"\bradio\s+edit\b"),
-    ("extended", r"\bextended(?:\s+mix|\s+version)?\b"),
-    ("remaster", r"\bremaster(?:ed)?\b"),
-    ("cover", r"\bcover\b"),
-    ("bass_boosted", r"\bbass\s+boosted\b"),
-    ("8d", r"\b8d\b"),
+VERSION_CONTEXT_WORDS = (
+    r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
+    r"исполнение|версия|микс|редакция|запись|концерт)"
+)
+VERSION_PRIORITY = [
+    "slowed",
+    "sped_up",
+    "remix",
+    "acoustic",
+    "instrumental",
+    "live",
+    "radio_edit",
+    "extended",
+    "remaster",
+    "cover",
+    "bass_boosted",
+    "8d",
+    "other",
 ]
-VERSION_PRIORITY = ["slowed", "sped_up", "remix", "acoustic", "instrumental", "live", "radio_edit", "extended", "remaster", "cover", "bass_boosted", "8d", "other"]
+
+
+def _direct_marker(term):
+    return rf"(?<!\w)(?:{term})(?!\w)"
+
+
+def _contextual_marker(term):
+    return (
+        rf"[\(\[][^)\]]*(?:{term})[^)\]]*[\)\]]"
+        rf"|\s[-\u2013\u2014]\s*(?:\d{{4}}\s+)?(?:{term})(?:\s+\d{{4}})?\b"
+        rf"|(?:^|\s)(?:{term})(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS}\b"
+        rf"|(?:^|\s){VERSION_CONTEXT_WORDS}(?:\s*[- ]\s*|\s+)(?:{term})\b"
+        rf"|(?:^|\s)(?:{term})\s+\d{{4}}\s*$"
+    )
+
+
+def _segment_marker(term):
+    return (
+        rf"^(?:\d{{4}}\s+)?(?:{term})"
+        rf"(?:(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS})?"
+        rf"(?:\s+\d{{4}})?$"
+    )
+
+
+VERSION_TERMS = [
+    ("slowed", r"slowed(?:\s+down)?|замедленн\w*|замедлено|слоудаун", "direct"),
+    ("sped_up", r"sped[- ]?up|speed(?:ed)?[- ]?up|nightcore|ускоренн\w*|ускорено|спид[- ]?ап|найткор", "direct"),
+    ("remix", r"remix|rmx|bootleg|mashup|flip|rework|рем[ие]кс\w*|бутлег|мэшап", "direct"),
+    (
+        "acoustic",
+        r"acoustic|unplugged|акустик\w*|акустическ\w*|анплагд",
+        "context",
+    ),
+    (
+        "instrumental",
+        r"instrumental|karaoke|минусовк\w*|инструментал\w*|караоке",
+        "context",
+    ),
+    (
+        "live",
+        r"live(?:\s+(?:at|from|in|version|recording|session|concert)\b[^)\]]*)?|"
+        r"концертн\w*|живое\s+исполнение|живь[её]м|концерт",
+        "context",
+    ),
+    ("radio_edit", r"radio\s+edit|радио[- ]?(?:версия|редакция)", "direct"),
+    ("extended", r"extended|расширенн\w*|удлин[её]нн\w*", "context"),
+    ("remaster", r"remaster\w*|ремастер\w*|ремастеринг", "context"),
+    ("cover", r"cover|кавер", "context"),
+    ("bass_boosted", r"bass\s+boosted|бас\s*буст(?:ед)?", "direct"),
+    ("8d", r"8d", "direct"),
+]
+
+VERSION_PATTERNS = [
+    (name, _direct_marker(term) if mode == "direct" else _contextual_marker(term))
+    for name, term, mode in VERSION_TERMS
+]
+VERSION_SEGMENT_PATTERNS = [
+    (name, _direct_marker(term) if mode == "direct" else _segment_marker(term))
+    for name, term, mode in VERSION_TERMS
+]
 
 
 def now_iso():
@@ -67,17 +131,22 @@ def artists_match(input_artist, mb_names):
     return input_tokens.issubset(mb_tokens) or mb_tokens.issubset(input_tokens)
 
 
-def _marker_present(text):
+def _marker_present(text, standalone=False):
     lowered = (text or "").casefold()
-    return any(re.search(pattern, lowered, flags=re.IGNORECASE) for _, pattern in VERSION_PATTERNS)
+    patterns = VERSION_SEGMENT_PATTERNS if standalone else VERSION_PATTERNS
+    return any(re.search(pattern, lowered, flags=re.IGNORECASE) for _, pattern in patterns)
 
 
 def _strip_markers(text):
     result = text
     for _ in range(4):
-        updated = re.sub(r"\s*[\(\[\{][^)\]\}]*[\)\]\}]", lambda match: "" if _marker_present(match.group(0)) else match.group(0), result)
+        updated = re.sub(
+            r"\s*[\(\[\{][^)\]\}]*[\)\]\}]",
+            lambda match: "" if _marker_present(match.group(0)) else match.group(0),
+            result,
+        )
         parts = re.split(r"(\s+-\s+)", updated)
-        while len(parts) >= 3 and _marker_present(parts[-1]):
+        while len(parts) >= 3 and _marker_present(parts[-1], standalone=True):
             parts = parts[:-2]
         updated = "".join(parts).strip()
         if updated == result:
