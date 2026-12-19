@@ -47,7 +47,9 @@ docker run --rm -d --name mlm-smoke \
   music-library-manager:0.1.0
 ```
 
-With rootless Podman on an SELinux host, add `:Z` to the bind mount and use `podman unshare chown 1000:1000 /tmp/mlm-smoke/database` instead of `sudo chown`.
+With rootless Podman on an SELinux host, add `:Z` to the temporary bind mount and use `podman unshare chown 1000:1000 /tmp/mlm-smoke/database` instead of `sudo chown`. Without the label SELinux blocks writes and shows a desktop alert.
+
+Do not add `:Z` or `:z` to shared music or database mounts in `/opt/docker/media/compose.yml` by default. Relabeling shared volumes affects other services such as Navidrome, Music Assistant and the old `music-catalog`. Follow the existing media Compose conventions and only change labels after review and approval.
 
 Check health and the served frontend:
 
