@@ -2086,7 +2086,11 @@ def recover_worker_state(
     from review_worker import reconcile_review_jobs
 
     review_reconciled = reconcile_review_jobs(
-        db, inbox_dir=inbox, quarantine_dir=quarantine
+        db,
+        inbox_dir=inbox,
+        quarantine_dir=quarantine,
+        now=current,
+        only_due=False,
     )
     ingest_reconciled = reconcile_ingest_moves(
         db,
@@ -2126,7 +2130,11 @@ def run_worker_iteration(
     from review_worker import reconcile_review_jobs
 
     review_reconciled = reconcile_review_jobs(
-        db, inbox_dir=inbox, quarantine_dir=quarantine
+        db,
+        inbox_dir=inbox,
+        quarantine_dir=quarantine,
+        now=stamp,
+        only_due=True,
     )
     ingest_reconciled = reconcile_ingest_moves(
         db,
@@ -2188,6 +2196,7 @@ def run_worker_iteration(
                     worker_id=worker_id,
                     inbox_dir=inbox,
                     quarantine_dir=quarantine,
+                    now=claim_time,
                 )
             else:
                 result = fail_job(
