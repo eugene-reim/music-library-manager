@@ -281,15 +281,30 @@ def evaluate_duplicate(db, fingerprint_array, version_key, title, incoming, conf
 
 
 def record_duplicate_result(db, result, source="import"):
-    from duplicate_store import record_duplicate_check
+    from duplicate_store import record_duplicate_check, update_duplicate_check
 
+    if source == "recompute":
+        incoming = result.get("incoming") or {}
+        matched = result.get("matched_file") or {}
+        existing = db.conn.execute(
+            "SELECT id FROM duplicate_checks "
+            "WHERE source='recompute' AND decision=? AND incoming_sha256=? "
+            "AND incoming_path=? AND matched_file_id=? ORDER BY id LIMIT 1",
+            (
+                result["decision"],
+                incoming.get("sha256"),
+                incoming.get("source_path") or incoming.get("path"),
+                matched.get("file_id"),
+            ),
+        ).fetchone()
+        if existing is not None:
+            check_id = existing[0]
+            result["check_id"] = check_id
+            update_duplicate_check(db, check_id, result, source=source)
+            return check_id
     check_id = record_duplicate_check(db, result, source=source)
     result["check_id"] = check_id
-    db.conn.execute(
-        "UPDATE duplicate_checks SET details_json=? WHERE id=?",
-        (json.dumps(result, ensure_ascii=False), check_id),
-    )
-    db.conn.commit()
+    update_duplicate_check(db, check_id, result, source=source)
     return check_id
 
 

@@ -87,6 +87,36 @@ class RecomputeCliTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["decision"], "review_similar_version")
 
+    def test_invalid_duplicate_configuration_fails_before_processing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / "inbox"
+            database_dir = root / "database"
+            config_dir = root / "config"
+            for directory in (root / "library", root / "quarantine", inbox, config_dir):
+                directory.mkdir(parents=True, exist_ok=True)
+            incoming = inbox / "Artist - Song.flac"
+            incoming.write_bytes(b"audio")
+            patches = [
+                mock.patch.object(watch_inbox, "INBOX", inbox),
+                mock.patch.object(watch_inbox, "LIBRARY", root / "library"),
+                mock.patch.object(watch_inbox, "QUARANTINE", root / "quarantine"),
+                mock.patch.object(watch_inbox, "DATABASE_DIR", database_dir),
+                mock.patch.object(watch_inbox, "CONFIG_DIR", config_dir),
+            ]
+            for patcher in patches:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            stderr = io.StringIO()
+            with mock.patch.dict("os.environ", {"MUSIC_DUPLICATE_COVERAGE": "not-a-number"}):
+                with contextlib.redirect_stderr(stderr):
+                    exit_code = watch_inbox.main(["--recompute-duplicates"])
+
+            self.assertEqual(exit_code, 2)
+            self.assertIn("invalid duplicate configuration", stderr.getvalue())
+            self.assertTrue(incoming.is_file())
+            self.assertFalse((database_dir / "catalog.sqlite3").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

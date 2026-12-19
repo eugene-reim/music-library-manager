@@ -197,6 +197,26 @@ class DuplicatePolicyTests(unittest.TestCase):
         self.assertEqual(statuses, ["active", "active"])
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
 
+    def test_recompute_is_idempotent_across_repeated_runs(self):
+        first = self.seed_file("Song", sha256="sha-one", mb_recording_id="mb-1")
+        second = self.seed_file("Song (Live)", sha256="sha-two", mb_recording_id="mb-2")
+
+        first_run = recompute_duplicates(self.db, checked_at="2026-01-02T03:04:05+00:00")
+        second_run = recompute_duplicates(self.db, checked_at="2026-01-02T04:05:06+00:00")
+
+        self.assertEqual(len(first_run), 1)
+        self.assertEqual(len(second_run), 1)
+        self.assertEqual(first_run[0]["check_id"], second_run[0]["check_id"])
+        rows = list_duplicate_checks(self.db, source="recompute")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["checked_at"], "2026-01-02T04:05:06+00:00")
+        self.assertEqual(rows[0]["matched_file_id"], first["file_id"])
+        self.assertEqual(rows[0]["incoming_sha256"], "sha-two")
+        self.assertEqual(rows[0]["details"]["check_id"], rows[0]["id"])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files WHERE status='active'").fetchone()[0], 2)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
+        self.assertTrue(second)
+
     def test_recompute_finds_same_version_existing_duplicates(self):
         first = self.seed_file("Song", sha256="sha-one", mb_recording_id="mb-1")
         second = self.seed_file("Song", sha256="sha-two", mb_recording_id="mb-2")

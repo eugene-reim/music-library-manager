@@ -448,7 +448,7 @@ def seed_library(db):
             log(f"SEED ERROR {relative}: {type(error).__name__}: {error}")
 
 
-def process_file(path, db):
+def process_file(path, db, duplicate_config=None):
     try:
         audio = validate_audio(path)
     except Exception as error:
@@ -522,7 +522,7 @@ def process_file(path, db):
         version_key,
         title,
         incoming_candidate,
-        config=DuplicateConfig.from_env(),
+        config=duplicate_config or DuplicateConfig.from_env(),
     )
     if duplicate_result["decision"] != "no_match":
         record_duplicate_result(db, duplicate_result, source="import")
@@ -702,6 +702,11 @@ def main(argv=None):
     parser.add_argument("--list-review", action="store_true")
     parser.add_argument("--recompute-duplicates", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        duplicate_config = DuplicateConfig.from_env()
+    except ValueError as error:
+        print(f"error: invalid duplicate configuration: {error}", file=sys.stderr)
+        return 2
     for directory in (INBOX, LIBRARY, QUARANTINE, DATABASE_DIR, CONFIG_DIR):
         directory.mkdir(parents=True, exist_ok=True)
     db = CatalogDB(DATABASE_DIR / "catalog.sqlite3")
@@ -710,7 +715,17 @@ def main(argv=None):
         db.close()
         return 0
     if args.recompute_duplicates:
-        results = recompute_duplicates(db)
+        lock = (CONFIG_DIR / "catalog-worker.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another catalog worker is already running")
+            db.close()
+            return 1
+        try:
+            results = recompute_duplicates(db, config=duplicate_config)
+        finally:
+            lock.close()
         print(json.dumps(results, ensure_ascii=False, indent=2))
         db.close()
         return 0
@@ -732,7 +747,7 @@ def main(argv=None):
             for path in ready_files():
                 if path.exists():
                     try:
-                        process_file(path, db)
+                        process_file(path, db, duplicate_config)
                     except Exception as error:
                         log(f"ERROR processing {path}: {type(error).__name__}: {error}")
                         if path.exists():

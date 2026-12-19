@@ -53,7 +53,7 @@ Command line:
 python worker/watch_inbox.py --recompute-duplicates
 ```
 
-The command prints the new results as JSON and exits `0`. Run it while writers are stopped or in a maintenance window on large catalogs; repeated runs append audit rows in `duplicate_checks`.
+The command prints the results as JSON and exits `0`. It acquires the worker lock and refuses to run while the daemon holds it. Repeated runs update the existing `recompute` row for the same incoming path, matched file and decision instead of adding duplicates. Invalid `MUSIC_DUPLICATE_*` values fail before directory or database access with exit code `2`.
 
 ## Tests
 
