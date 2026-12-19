@@ -113,6 +113,13 @@ class TokenFileTests(unittest.TestCase):
             with self.assertRaises(YandexAuthError):
                 load_token_file(path)
 
+    def test_creates_private_parent_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "first" / "second" / "token.json"
+            save_token_file(path, Token(access_token="secret-value"))
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.parent.parent.stat().st_mode), 0o700)
+
 
 class OAuthDeviceFlowTests(unittest.TestCase):
     def setUp(self):
@@ -425,6 +432,31 @@ class YandexMusicClientTests(unittest.TestCase):
                 with self.assertRaises(YandexProtocolError):
                     self.client(transport).download_track("101:201")
                 self.assertEqual(len(transport.requests), 2)
+
+    def test_cdn_auth_errors_are_unavailable_not_oauth_failure(self):
+        option = {"result": [
+            {"codec": "mp3", "bitrate_in_kbps": 320, "preview": False, "download_info_url": "https://storage.mds.yandex.net/320"},
+        ]}
+        xml = (
+            b"<download-info><host>music.yandex.net</host><path>/get/path/file.mp3</path>"
+            b"<ts>12345</ts><s>signed</s></download-info>"
+        )
+        xml_transport = FakeTransport([
+            json_response(option),
+            HttpResponse(403, {}, b"forbidden"),
+        ])
+        with self.assertRaises(YandexUnavailableError):
+            self.client(xml_transport).download_track("101:201")
+        self.assertEqual(len(xml_transport.requests), 2)
+
+        mp3_transport = FakeTransport([
+            json_response(option),
+            HttpResponse(200, {"Content-Type": "application/xml"}, xml),
+            HttpResponse(403, {}, b"forbidden"),
+        ])
+        with self.assertRaises(YandexUnavailableError):
+            self.client(mp3_transport).download_track("101:201")
+        self.assertEqual(len(mp3_transport.requests), 3)
 
     def test_safe_redirect_handler_refuses_cross_host_and_http_redirects(self):
         handler = _SafeRedirectHandler()

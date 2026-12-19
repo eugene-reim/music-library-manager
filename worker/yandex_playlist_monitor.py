@@ -147,12 +147,23 @@ def _start_run(db: Any, playlist_id: int, stamp: str) -> Optional[int]:
     try:
         with db.conn:
             cursor = db.conn.execute(
-                "INSERT INTO yandex_playlist_runs(playlist_id, status, started_at) VALUES(?, 'running', ?)",
-                (playlist_id, stamp),
+                """INSERT INTO yandex_playlist_runs(
+                       playlist_id, status, started_at, heartbeat_at
+                   ) VALUES(?, 'running', ?, ?)""",
+                (playlist_id, stamp, stamp),
             )
             return cursor.lastrowid
     except sqlite3.IntegrityError:
         return None
+
+
+def _touch_run(db: Any, run_id: int, stamp: str) -> None:
+    with db.conn:
+        db.conn.execute(
+            """UPDATE yandex_playlist_runs SET heartbeat_at=?
+               WHERE id=? AND status='running'""",
+            (stamp, run_id),
+        )
 
 
 def _finish_run(
@@ -167,13 +178,13 @@ def _finish_run(
     error_code: Optional[str] = None,
     error_summary: Optional[str] = None,
     snapshot_hash: Optional[str] = None,
-) -> None:
+) -> bool:
     with db.conn:
-        db.conn.execute(
+        cursor = db.conn.execute(
             """UPDATE yandex_playlist_runs
                SET status=?, finished_at=?, added_count=?, removed_count=?, moved_count=?,
                    error_code=?, error_summary=?, snapshot_hash=?
-               WHERE id=?""",
+               WHERE id=? AND status='running'""",
             (
                 status,
                 stamp,
@@ -186,6 +197,7 @@ def _finish_run(
                 run_id,
             ),
         )
+        return cursor.rowcount == 1
 
 
 def _record_playlist_error(
@@ -489,6 +501,24 @@ def _sanitize_component(value: Any, fallback: str) -> str:
     return (text or fallback)[:120]
 
 
+MAX_FILENAME_BYTES = 255
+
+
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    data = value.encode("utf-8")
+    if len(data) <= max_bytes:
+        return value
+    clipped = data[:max_bytes]
+    while clipped:
+        try:
+            return clipped.decode("utf-8")
+        except UnicodeDecodeError:
+            clipped = clipped[:-1]
+    return ""
+
+
 def _write_inbox_file(
     inbox_dir: Path,
     metadata: Dict[str, Any],
@@ -503,8 +533,17 @@ def _write_inbox_file(
     artists = metadata.get("artists") or []
     artist = _sanitize_component(artists[0] if artists else "Unknown Artist", "Unknown Artist")
     title = _sanitize_component(metadata.get("title") or "Unknown Title", "Unknown Title")
-    numeric_id = _sanitize_component(str(track_id).split(":", 1)[0], "track")
-    base = f"{artist} - {title} [ym{numeric_id}]"[:180].rstrip(" .") or f"ym{numeric_id}"
+    numeric_id = _truncate_utf8(_sanitize_component(str(track_id).split(":", 1)[0], "track"), 24)
+    suffix_budget = 24
+    extension_bytes = len(extension.encode("utf-8"))
+    max_base_bytes = max(1, MAX_FILENAME_BYTES - extension_bytes - suffix_budget)
+    track_suffix = f" [ym{numeric_id}]" if numeric_id else ""
+    suffix_bytes = len(track_suffix.encode("utf-8"))
+    head_budget = max(0, max_base_bytes - suffix_bytes)
+    head = _truncate_utf8(f"{artist} - {title}", head_budget).strip(" .")
+    if not head:
+        head = "ym"
+    base = _truncate_utf8(f"{head}{track_suffix}".strip(" ."), max_base_bytes) or f"ym{numeric_id}"
 
     fd, temp_name = tempfile.mkstemp(prefix=".yandex-", suffix=".part", dir=inbox_dir)
     try:
@@ -517,24 +556,37 @@ def _write_inbox_file(
         while True:
             suffix = "" if index == 1 else f"-{index}"
             candidate = inbox_dir / f"{base}{suffix}{extension}"
-            if candidate.exists():
-                try:
-                    if candidate.read_bytes() == payload.data:
-                        return candidate.relative_to(inbox_dir).as_posix()
-                except OSError:
-                    pass
+            if os.path.lexists(candidate):
+                if candidate.is_file():
+                    try:
+                        if candidate.read_bytes() == payload.data:
+                            return candidate.relative_to(inbox_dir).as_posix()
+                    except OSError:
+                        pass
                 index += 1
                 continue
             try:
                 os.link(temp_name, candidate)
                 return candidate.relative_to(inbox_dir).as_posix()
             except FileExistsError:
+                try:
+                    if candidate.is_file() and candidate.read_bytes() == payload.data:
+                        return candidate.relative_to(inbox_dir).as_posix()
+                except OSError:
+                    pass
+                index += 1
                 continue
             except OSError:
-                os.replace(temp_name, candidate)
-                return candidate.relative_to(inbox_dir).as_posix()
-    except Exception:
-        raise
+                try:
+                    with open(candidate, "xb") as handle:
+                        handle.write(payload.data)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(candidate, 0o644)
+                    return candidate.relative_to(inbox_dir).as_posix()
+                except FileExistsError:
+                    index += 1
+                    continue
     finally:
         try:
             os.unlink(temp_name)
@@ -550,6 +602,7 @@ def process_acquisitions(
     *,
     stamp: Optional[str] = None,
     max_attempts: int = 3,
+    on_progress: Optional[Callable[[], None]] = None,
 ) -> Dict[str, int]:
     stamp = stamp or now_iso()
     max_attempts = max(1, int(max_attempts))
@@ -573,6 +626,8 @@ def process_acquisitions(
     }
 
     for row in rows:
+        if on_progress is not None:
+            on_progress()
         metadata = {
             "title": row["title"] or "",
             "artists": _json_list(row["artists_json"]),
@@ -708,12 +763,13 @@ def _recover_stale_runs(
     if now_epoch is None:
         return
     rows = db.conn.execute(
-        """SELECT id, started_at FROM yandex_playlist_runs
+        """SELECT id, started_at, heartbeat_at FROM yandex_playlist_runs
            WHERE playlist_id=? AND status='running'""",
         (playlist_id,),
     ).fetchall()
     for row in rows:
-        started = _parse_timestamp_epoch(row["started_at"])
+        activity = row["heartbeat_at"] or row["started_at"]
+        started = _parse_timestamp_epoch(activity)
         if started is None or now_epoch - started >= float(stale_run_seconds):
             with db.conn:
                 db.conn.execute(
@@ -857,6 +913,7 @@ def poll_playlist(
             }
 
         stats = apply_snapshot(db, playlist_id, run_id, snapshot, stamp)
+        _touch_run(db, run_id, stamp)
         try:
             acquisition_counts = process_acquisitions(
                 db,
@@ -865,6 +922,7 @@ def poll_playlist(
                 inbox_dir,
                 stamp=stamp,
                 max_attempts=max_attempts,
+                on_progress=lambda: _touch_run(db, run_id, stamp),
             )
         except YandexAuthError:
             _finish_run(
@@ -889,7 +947,7 @@ def poll_playlist(
                 "playlist_uuid": str(playlist_uuid),
             }
 
-        _finish_run(
+        finished = _finish_run(
             db,
             run_id,
             "succeeded",
@@ -899,6 +957,13 @@ def poll_playlist(
             moved_count=stats["moved_count"],
             snapshot_hash=stats["snapshot_hash"],
         )
+        if not finished:
+            return {
+                "status": "failed",
+                "run_id": run_id,
+                "error_code": "run_superseded",
+                "playlist_uuid": str(playlist_uuid),
+            }
         with db.conn:
             db.conn.execute(
                 """UPDATE yandex_playlists
@@ -1057,7 +1122,6 @@ def main(
     init_parser = subparsers.add_parser("init-auth", help="Run OAuth Device Flow and save token file")
     init_parser.add_argument("--token-file", default=os.environ.get("YANDEX_MUSIC_TOKEN_FILE"))
     init_parser.add_argument("--client-id", default=os.environ.get("YANDEX_OAUTH_CLIENT_ID"))
-    init_parser.add_argument("--client-secret", default=os.environ.get("YANDEX_OAUTH_CLIENT_SECRET"))
     init_parser.add_argument("--device-id", default=None)
     init_parser.add_argument("--device-name", default="MusicLibraryManager")
 
@@ -1091,7 +1155,7 @@ def main(
             oauth = YandexOAuthClient(
                 http_transport,
                 args.client_id,
-                args.client_secret,
+                os.environ.get("YANDEX_OAUTH_CLIENT_SECRET"),
                 device_id=args.device_id,
                 device_name=args.device_name,
                 sleep=sleep,

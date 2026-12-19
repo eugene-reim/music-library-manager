@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS yandex_playlist_runs (
     playlist_id INTEGER NOT NULL REFERENCES yandex_playlists(id) ON DELETE CASCADE,
     status TEXT NOT NULL,
     started_at TEXT NOT NULL,
+    heartbeat_at TEXT,
     finished_at TEXT,
     added_count INTEGER NOT NULL DEFAULT 0,
     removed_count INTEGER NOT NULL DEFAULT 0,

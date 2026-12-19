@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import stat
 import tempfile
@@ -524,6 +525,108 @@ class PlaylistMonitorTests(unittest.TestCase):
         self.assertTrue(row["inbox_path"])
         self.assertNotIn("/", row["inbox_path"])
         self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o644)
+
+    def test_cdn_auth_failure_during_acquisition_does_not_pause_playlist(self):
+        client = FakeMusicClient(
+            [make_snapshot("lk.test", [make_track("101:201", "Song A", position=0)])],
+            downloads={"101:201": YandexUnavailableError("CDN 403")},
+        )
+        result = poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        self.assertEqual(result["status"], "succeeded")
+        playlist = self.db.conn.execute(
+            "SELECT status FROM yandex_playlists WHERE playlist_uuid='lk.test'"
+        ).fetchone()
+        self.assertEqual(playlist["status"], "active")
+        acquisition = self.db.conn.execute(
+            "SELECT status, last_error_code FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertEqual(acquisition["status"], "pending")
+        self.assertEqual(acquisition["last_error_code"], "transient_failure")
+
+    def test_unavailable_during_acquisition_stops_batch_and_fails_at_limit(self):
+        snapshot = make_snapshot("lk.test", [
+            make_track("101:201", "Song A", position=0),
+            make_track("102:202", "Song B", position=1),
+        ])
+        client = FakeMusicClient(
+            [snapshot],
+            downloads={"101:201": YandexUnavailableError("service unavailable")},
+        )
+        poll_playlist(
+            self.db,
+            "lk.test",
+            client,
+            self.inbox,
+            now="2026-01-01T00:00:00+00:00",
+            max_attempts=1,
+        )
+        self.assertEqual(client.download_calls, ["101:201"])
+        rows = {
+            row["track_id"]: row
+            for row in self.db.conn.execute(
+                "SELECT track_id, status, attempts FROM yandex_playlist_acquisitions"
+            ).fetchall()
+        }
+        self.assertEqual(rows["101:201"]["status"], "failed")
+        self.assertEqual(rows["101:201"]["attempts"], 1)
+        self.assertEqual(rows["102:202"]["status"], "pending")
+        self.assertEqual(rows["102:202"]["attempts"], 0)
+
+    def test_long_cyrillic_filename_is_truncated_by_utf8_bytes(self):
+        artist = "Исполнитель " * 30
+        title = "Очень длинное название " * 25
+        client = FakeMusicClient([
+            make_snapshot("lk.test", [
+                make_track("101:201", title, artists=(artist,), position=0),
+            ])
+        ])
+        result = poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        self.assertEqual(result["status"], "succeeded")
+        files = [path for path in self.inbox.iterdir() if path.is_file()]
+        self.assertEqual(len(files), 1)
+        self.assertLessEqual(len(files[0].name.encode("utf-8")), 255)
+        acquisition = self.db.conn.execute(
+            "SELECT status FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertEqual(acquisition["status"], "downloaded")
+
+    def test_broken_symlink_candidate_is_skipped_without_looping(self):
+        candidate = self.inbox / "Artist A - Song A [ym101].mp3"
+        os.symlink(self.inbox / "missing-target.mp3", candidate)
+        client = FakeMusicClient([
+            make_snapshot("lk.test", [make_track("101:201", "Song A", artists=("Artist A",), position=0)])
+        ])
+        result = poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        self.assertEqual(result["status"], "succeeded")
+        acquisition = self.db.conn.execute(
+            "SELECT status, inbox_path FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertEqual(acquisition["status"], "downloaded")
+        self.assertTrue(acquisition["inbox_path"].endswith("-2.mp3"))
+        self.assertEqual((self.inbox / acquisition["inbox_path"]).read_bytes(), b"audio-101:201")
+
+    def test_fresh_heartbeat_prevents_stale_run_recovery(self):
+        playlist_id = self.db.conn.execute(
+            "SELECT id FROM yandex_playlists WHERE playlist_uuid='lk.test'"
+        ).fetchone()[0]
+        self.db.conn.execute(
+            """INSERT INTO yandex_playlist_runs(
+                   playlist_id, status, started_at, heartbeat_at
+               ) VALUES(?, 'running', ?, ?)""",
+            (playlist_id, "2000-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+        )
+        self.db.conn.commit()
+        client = FakeMusicClient([make_snapshot("lk.test", [])])
+        result = poll_playlist(
+            self.db,
+            "lk.test",
+            client,
+            self.inbox,
+            now="2026-01-01T00:01:00+00:00",
+            stale_run_seconds=3600,
+        )
+        self.assertEqual(result["status"], "already_running")
+        self.assertEqual(client.fetch_calls, [])
 
     def test_run_loop_force_retries_paused_playlist_only_once(self):
         self.db.conn.execute(

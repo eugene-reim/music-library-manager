@@ -66,16 +66,16 @@ class PlaylistCliTests(unittest.TestCase):
 
     def test_init_auth_saves_token_without_printing_secrets(self):
         transport = FakeOAuthTransport()
-        code, stdout, stderr = self.run_cli(
-            [
-                "init-auth",
-                "--token-file", str(self.token_path),
-                "--client-id", "client-id",
-                "--client-secret", "client-secret",
-                "--device-id", "device-id",
-            ],
-            transport=transport,
-        )
+        with mock.patch.dict(os.environ, {"YANDEX_OAUTH_CLIENT_SECRET": "client-secret"}):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "init-auth",
+                    "--token-file", str(self.token_path),
+                    "--client-id", "client-id",
+                    "--device-id", "device-id",
+                ],
+                transport=transport,
+            )
         self.assertEqual(code, 0, stderr)
         self.assertIn("USER-CODE", stdout)
         self.assertIn("https://oauth.yandex.ru/device", stdout)

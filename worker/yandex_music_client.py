@@ -166,11 +166,17 @@ class DeviceCode:
 
 def save_token_file(path: Union[str, Path], token: Token) -> None:
     path = Path(path)
-    parent_existed = path.parent.exists()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not parent_existed:
+    missing_parents = []
+    parent = path.parent
+    while not parent.exists():
+        missing_parents.append(parent)
+        if parent.parent == parent:
+            break
+        parent = parent.parent
+    for directory in reversed(missing_parents):
+        directory.mkdir(mode=0o700, exist_ok=True)
         try:
-            os.chmod(path.parent, 0o700)
+            os.chmod(directory, 0o700)
         except OSError:
             pass
     payload = json.dumps(token.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
@@ -408,6 +414,7 @@ class YandexMusicClient:
         headers: Optional[Dict[str, str]] = None,
         params: Optional[Union[Dict[str, Any], Sequence[Tuple[str, Any]]]] = None,
         form: Optional[Union[Dict[str, Any], Sequence[Tuple[str, Any]]]] = None,
+        auth_required: bool = True,
     ) -> HttpResponse:
         last_exception: Optional[YandexMusicError] = None
         for attempt in range(self.max_retries + 1):
@@ -428,7 +435,9 @@ class YandexMusicClient:
                 raise
             status = response.status
             if status in (401, 403):
-                raise YandexAuthError("Yandex Music authorization failed or token expired")
+                if auth_required:
+                    raise YandexAuthError("Yandex Music authorization failed or token expired")
+                raise YandexUnavailableError("Yandex download link rejected")
             if status == 429:
                 retry_after = _parse_retry_after(response.headers)
                 if attempt < self.max_retries:
@@ -630,6 +639,7 @@ class YandexMusicClient:
             "GET",
             download_info_url,
             headers={"User-Agent": USER_AGENT},
+            auth_required=False,
         )
         if len(response.body) > MAX_DOWNLOAD_INFO_BYTES:
             raise YandexProtocolError("download info XML is too large")
@@ -669,7 +679,12 @@ class YandexMusicClient:
         options = self.get_download_options(track_id)
         option = self.choose_download_option(options)
         direct_url = self.resolve_direct_url(option)
-        response = self._request_raw("GET", direct_url, headers={"User-Agent": USER_AGENT})
+        response = self._request_raw(
+            "GET",
+            direct_url,
+            headers={"User-Agent": USER_AGENT},
+            auth_required=False,
+        )
         if not response.body:
             raise YandexProtocolError("downloaded track is empty")
         numeric_id = str(track_id).split(":", 1)[0]
