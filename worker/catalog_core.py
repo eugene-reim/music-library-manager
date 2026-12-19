@@ -709,6 +709,18 @@ class CatalogDB:
         ).fetchone()
 
     def record_import(self, meta, version, file_info, confidence):
+        from quality_service import validate_quality_fields
+
+        validate_quality_fields({
+            "codec": file_info.get("codec"),
+            "bitrate": file_info.get("bitrate"),
+            "sample_rate": file_info.get("sample_rate"),
+            "bit_depth": file_info.get("bit_depth"),
+            "duration": file_info.get("duration"),
+            "quality_rank": file_info.get("quality_rank"),
+            "lossless": bool(file_info.get("lossless")),
+            "quality_label": file_info.get("quality_label"),
+        })
         work_artist = primary_artist_name(meta)
         work_key = f"{norm_text(version['base_title'])}|{norm_text(work_artist)}"
         flags_json = json.dumps(version["flags"], ensure_ascii=False)

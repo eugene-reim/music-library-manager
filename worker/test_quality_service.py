@@ -166,6 +166,19 @@ class QualityQueueTests(unittest.TestCase):
         self.assertEqual(source["quality_upgrade_id"], upgrade["id"])
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0], 1)
 
+    def test_record_import_rejects_inflated_metadata_for_lossless_and_lossy(self):
+        for kwargs in (
+            dict(codec="flac", bitrate=None, bit_depth=16, rank=1, lossless=True, sha256="bad-flac"),
+            dict(codec="mp3", bitrate=320000, bit_depth=None, rank=1, lossless=True, sha256="bad-mp3"),
+        ):
+            with self.assertRaises(QualityError):
+                self.record_file(**kwargs)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM works").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM artists").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM quality_upgrades").fetchone()[0], 0)
+
     def test_lossless_import_creates_no_upgrade_candidate(self):
         ids = self.record_file(
             codec="flac", bitrate=None, bit_depth=16, rank=2, lossless=True,
