@@ -9,7 +9,6 @@ import urllib.request
 from pathlib import Path
 
 from yandex_music_client import (
-    DeviceCode,
     HttpResponse,
     Token,
     YandexAuthError,

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from catalog_core import CatalogDB, SCHEMA, classify_version
+from catalog_core import SCHEMA, CatalogDB, classify_version
 from yandex_music_client import (
     DownloadPayload,
     PlaylistSnapshot,

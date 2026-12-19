@@ -7,8 +7,8 @@ Create Date: 2026-12-19 00:00:00 UTC
 """
 from typing import Sequence, Union
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 from backend.schema_compat import check_artists_table_compatibility
 

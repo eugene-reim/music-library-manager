@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from catalog_core import CatalogDB, now_iso, sha256_file
+from catalog_core import CatalogDB, sha256_file
 
 INBOX = Path(os.environ.get("MUSIC_INBOX", "/music/inbox"))
 DATABASE_DIR = Path(os.environ.get("MUSIC_DATABASE_DIR", "/music/database"))

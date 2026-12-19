@@ -20,6 +20,8 @@ dev = [
     "httpx2>=2.0,<3.0",
     "numpy>=1.26,<3.0",
     "pytest>=8.0,<10.0",
+    "pyyaml>=6.0,<7.0",
+    "ruff>=0.14,<1.0",
 ]
 worker = [
     "beets>=2.0,<3.0",
@@ -30,6 +32,14 @@ worker = [
 [tool.setuptools.packages.find]
 include = ["backend*"]
 
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = ["frontend/build", "frontend/node_modules"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
 [tool.pytest.ini_options]
 pythonpath = [".", "worker"]
-testpaths = ["tests/backend"]
+testpaths = ["tests/backend", "tests/repository"]
