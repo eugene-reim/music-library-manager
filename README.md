@@ -2,7 +2,7 @@
 
 A local assistant service for a home music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-Status: foundation stage. The repository contains the source code of the current catalog worker and documentation for the future product. The web interface and new architecture are not implemented yet.
+Status: foundation stage. The repository contains the current catalog worker, the standalone Yandex Music playlist monitor, the initial `backend` package with FastAPI/SQLAlchemy/Alembic skeleton, and documentation for the target product. The web interface and full target API are not implemented yet.
 
 ## What the product should do
 
@@ -34,7 +34,8 @@ Details: [docs/architecture.md](docs/architecture.md), [docs/api-contracts.md](d
 ## Repository layout
 
 ```text
-worker/    current catalog worker and its tests
+backend/   FastAPI, settings, SQLAlchemy/Alembic baseline and backend tests
+worker/    current catalog worker, playlist monitor and their tests
 tools/     operational bulk import scripts
 docs/      vision, architecture, data model and workflow
 ```
@@ -59,15 +60,27 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/domain-model.md](docs/domain-model.md)
 - [docs/current-state.md](docs/current-state.md)
 - [docs/github-workflow.md](docs/github-workflow.md)
+- [docs/yandex-playlist-monitor.md](docs/yandex-playlist-monitor.md)
+- [backend/README.md](backend/README.md)
 - [ADR 0001: technology baseline](docs/decisions/0001-technology-baseline.md)
 - [ADR 0002: API boundaries, background jobs and data ownership](docs/decisions/0002-api-boundaries-and-data-flow.md)
 
 ## Development
 
-The current worker has its own instructions in [worker/README.md](worker/README.md). Run tests from the repository root after installing Python dependencies:
+The current worker has its own instructions in [worker/README.md](worker/README.md). Run worker tests from the repository root:
 
 ```sh
 python3 -m unittest discover -s worker -p 'test_*.py'
 ```
 
-Full application architecture and launch commands will appear in later stages.
+Backend development setup, environment variables, migrations and tests are documented in [backend/README.md](backend/README.md):
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m pytest tests/backend
+alembic upgrade head
+```
+
+Full web interface and target deployment instructions will appear in later stages.

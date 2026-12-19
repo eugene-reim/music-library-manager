@@ -12,6 +12,8 @@
 - A separate catalog SQLite database at `/home/eugene/Music/database/catalog.sqlite3`.
 - An administrative CLI for listing, approving, rejecting and requeueing records.
 - Batch bulk import through `bulk_import.py` and `run_bulk_all.py`.
+- Standalone Yandex Music playlist monitor CLI with OAuth Device Flow, playlist diffs and one-way acquisition into `inbox`.
+- Initial `backend` package: FastAPI app factory, Pydantic settings, SQLAlchemy 2/Alembic baseline, SQLite WAL configuration and typed health, meta and artists skeleton endpoints.
 
 ## Where runtime data lives
 
@@ -30,9 +32,12 @@ The repository contains only source code, tests and documentation. At repository
 - Records with incomplete tags require manual review.
 - Similar versions and collisions remain in the review queue.
 - New cover art is not downloaded from the internet yet.
-- The web interface, API and Yandex Music synchronization are not implemented yet.
+- The web interface, full domain API and UI-driven Yandex Music synchronization are not implemented yet.
+- The playlist monitor is currently a standalone worker CLI and is not yet scheduled as a service in the `media` Compose project.
+- The backend foundation has typed health, meta and artists skeleton endpoints only; commands, review, quality and sync APIs are future work.
+- Background jobs, leases, idempotency persistence and audit tables from the target API contract are not implemented yet.
 - The current SQLite schema is a foundation for migration to the new model, not the final product schema.
 
 ## Immediate goal
 
-Prepare the repository, architecture baseline and GitHub Project. Product implementation starts after the foundation stage.
+Continue the v0.1 foundation: frontend skeleton, runtime integration in the existing `media` Compose project, CI hardening and security checks. Catalog schema v2 and full product implementation follow after the foundation tasks.

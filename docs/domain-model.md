@@ -13,6 +13,7 @@
 - `quality_upgrade`: candidate for replacing a Lossy file with a better version.
 - `review_item` (`review_queue`): record requiring a user decision.
 - `import_history`: import, error and retry log.
+- `manual_overrides`: manual metadata decisions and applied links keyed by file SHA256.
 - `sync_run`, `sync_item`: Yandex Music synchronization history and state of missing tracks.
 
 ## Operational Entities
@@ -52,12 +53,12 @@ These entities are not part of the music domain, but live in the same SQLite dat
 ### Review
 
 - `pending`: record awaits a decision.
-- `queued`: decision accepted and handed to worker, application pending.
+- `queued`: web/API created the durable command job; worker sets `queued` when it accepts or claims the `review.apply` job and application is pending.
 - `resolved`: record imported after confirmation or manual processing.
 - `rejected`: user rejected the record; file is not deleted.
 - `failed`: decision application failed; reason is stored in history and audit.
 
-Review transitions happen only through a `review.apply` job or automatic processing result. API commands carry `revision`/`If-Match`; a repeat with stale state is refused, and a version conflict sends the record to review.
+Review transitions happen only through worker execution of a `review.apply` job or automatic processing result. API commands carry `revision`/`If-Match`; a repeat with stale state is refused, and a version conflict sends the record to review. If worker never accepts the command job, the review remains `pending` and job history records the failure.
 
 ### File
 
@@ -115,7 +116,9 @@ Each file stores codec, bitrate, sample rate, bit depth, duration, SHA256, Chrom
 
 - The local catalog is the source of truth for files.
 - Yandex Music favorites are the source of user intent.
+- A non-secret `connection_id` identifies the configured Yandex Music token file; a single-account deployment uses a fixed `default` connection ID, and tokens are never stored in catalog tables.
 - Matching uses the stable Yandex Music identifier, ISRC, metadata and fingerprint with a confidence level.
 - Uncertain matches go to the review queue.
 - Removal from favorites does not delete the local file.
 - Source errors and restrictions are stored in synchronization history and audit without tokens or secrets.
+- The current playlist monitor persists monitoring state in `yandex_playlists`, `yandex_playlist_items`, `yandex_playlist_runs`, `yandex_playlist_changes` and `yandex_playlist_acquisitions`. The target `sync_run`/`sync_item` model maps to these tables during migration without dropping change or acquisition history.

@@ -72,11 +72,20 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 - Resource identifiers: stable numeric catalog `id` values or string UUIDs for jobs and sync runs.
 - Time: ISO 8601 UTC.
 - File paths in responses: logical or relative paths inside the configured volume (`inbox/...`, `library/...`, `quarantine/...`). Absolute host paths are not exposed in public API responses or audit.
-- Lists: `limit` (default 50, max 200) and `cursor`; filters and sorting are limited to an explicit whitelist.
-- Mutable aggregates (`review_queue`, `quality_upgrades`, settings) have `revision` and `ETag`. Commands with `If-Match` protect against decisions based on stale state.
+- Lists: `limit` (default 50, max 200) and `offset` (default 0); filters and sorting are limited to an explicit whitelist. Cursor pagination may be added later for large collections without changing existing fields.
+- Mutable aggregates (`review_queue`, `quality_upgrades`) have `revision` and `ETag`. Commands with `If-Match` protect against decisions based on stale state. Settings are read-only through this API.
 - All mutating requests (`POST`, `PUT`, `PATCH`) require an `Idempotency-Key` header. Missing header returns `400`.
 - Accepted background command response: `202 Accepted` with `{ "job_id": "...", "status": "queued" }`. Repeating with the same `Idempotency-Key` and body returns the original response.
-- API errors use `application/problem+json` as defined by RFC 9457.
+- API errors use `application/problem+json` as defined by RFC 9457 for product endpoints. The initial backend health skeleton returns a typed `HealthErrorResponse` JSON payload on `503`; this is a documented transitional subset until the shared error handler replaces it.
+
+### Access and Trust Boundary
+
+- Web/API is a local operator service. Bind it to loopback or an internal Docker network behind the existing authenticated reverse proxy; direct exposure to an untrusted LAN or the public internet is forbidden by default.
+- When authentication is enabled, callers use either a scoped operator bearer token or an identity asserted by the trusted reverse proxy after successful authentication. Untrusted clients must not be able to set identity headers directly.
+- Requester identity for `Idempotency-Key` scoping and audit `actor_id` comes from that authenticated subject. Missing or invalid credentials return `401`; an authenticated subject without permission returns `403`.
+- A local single-operator loopback deployment may omit proxy authentication. If no authentication is configured, binding to a non-loopback interface is a configuration error.
+- Browser mutating requests require same-origin behavior plus a CSRF token or equivalent same-site protection. `Idempotency-Key` does not replace authentication or CSRF checks.
+- Secrets and bearer tokens must never appear in URLs, logs, audit records or responses.
 
 ## 3. Planned Endpoints
 
@@ -85,7 +94,7 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 | Method | Path | Purpose | Changes state |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/health` | Process check, SQLite accessibility and worker readiness by heartbeat | No |
-| `GET` | `/api/v1/meta` | API version, schema version, capabilities and non-secret config flags | No |
+| `GET` | `/api/v1/meta` | API version, API prefix, app name, environment and non-secret runtime flags; schema/capabilities may be added later | No |
 | `GET` | `/api/v1/dashboard/summary` | Library counts, review queue, Lossy candidates and last sync state | No |
 | `GET` | `/api/v1/dashboard/quality` | Distribution by format, quality and upgrade candidates for charts | No |
 | `GET` | `/api/v1/dashboard/activity` | Recent import, decision and sync events without secrets | No |
@@ -115,7 +124,7 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 | `POST` | `/api/v1/reviews/{review_id}/reject` | Reject without deleting the file, enqueue `review.apply` with action `reject` | Job, audit |
 | `POST` | `/api/v1/reviews/{review_id}/requeue` | Return to automatic processing, enqueue `review.apply` with action `requeue` | Job, audit |
 
-`approve` body: required `artist`, `title`; optional `album`, `albumartist`, `track`, `disc`, `date`, `version_type`, `base_title`, `version_flags`. Web/API validates fields and stores command intent in a job; worker applies the catalog change, moves the file from `quarantine` to `inbox` and enqueues `ingest.process` only after a successful step. `reject` requires a non-empty `note`. All three commands require the current `revision` via `If-Match`; stale state returns `412`.
+`approve` body: required `artist`, `title`; optional `album`, `albumartist`, `track`, `disc`, `date`, `version_type`, `base_title`, `version_flags`. Web/API validates fields and stores command intent in a job; worker applies the catalog change, moves the file from `quarantine` to `inbox` and enqueues `ingest.process` only after a successful step. `reject` requires a non-empty `note`. All three commands require the current `revision` via `If-Match`; stale state returns `412`. Web/API never writes `review_queue` directly: the review remains `pending` until worker claims or accepts the `review.apply` job and sets `queued`; if the command fails before worker accepts it, the review stays pending and the job records the error.
 
 ### Quality
 
@@ -124,8 +133,10 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 | `GET` | `/api/v1/quality-upgrades` | Lossy upgrade candidates filtered by status and source availability | No |
 | `GET` | `/api/v1/quality-upgrades/{upgrade_id}` | Current file passport, desired rank, known sources and history | No |
 | `POST` | `/api/v1/quality-upgrades/scan` | Enqueue `quality.scan` to recompute candidates | Creates job and audit |
+| `POST` | `/api/v1/quality-upgrades/{upgrade_id}/fetch` | Enqueue `source.fetch` for the best permitted source of this candidate | Job, audit |
+| `POST` | `/api/v1/quality-upgrades/{upgrade_id}/replace` | Explicitly apply a validated better file as the active replacement | Job, audit |
 
-Automatic Lossy to Lossless transcoding is forbidden. `quality.scan` only computes candidates and links to permitted sources. Replacing an active file requires an explicit operation after a better validated version appears and never deletes the old physical copy without separate user confirmation.
+Automatic Lossy to Lossless transcoding is forbidden. `quality.scan` only computes candidates and links to permitted sources. `fetch` requires a known permitted source and returns `409` if a matching active file or active fetch already exists or the candidate is terminal. `replace` requires current `revision` via `If-Match` and a body with `new_file_id`; optional `delete_old_copy` defaults to `false`. If `delete_old_copy` is `true`, the request must also include `confirm_delete_old_copy: true` and `revision` confirmation, otherwise API returns `422`. The replacement job `quality.apply` validates that the new file is a better permitted version of the same recording/version, marks the old file `replaced` with a link, preserves history, and removes the old physical copy only after explicit confirmation. Replacing an active file never happens automatically.
 
 ### Yandex Music
 
@@ -138,7 +149,7 @@ Automatic Lossy to Lossless transcoding is forbidden. `quality.scan` only comput
 | `GET` | `/api/v1/yandex/sync-items` | Sync items filtered by run and status | No |
 | `POST` | `/api/v1/yandex/sync-items/{item_id}/fetch` | Enqueue `source.fetch` for a missing track if the source is permitted | Job, audit |
 
-Repeating `POST /api/v1/yandex/sync` while a sync is already running with the same `Idempotency-Key` returns the existing job. A new request without a key or with a different key while a job is active returns `409 sync_already_running`. `fetch` is refused if the track is already in the local catalog, the source is not permitted or the same item is already being processed; local files are not modified.
+Repeating `POST /api/v1/yandex/sync` while a sync is already running with the same `Idempotency-Key` returns the existing job. A missing `Idempotency-Key` always returns `400`. A request with a different valid `Idempotency-Key` while a job is active returns `409 sync_already_running`. `fetch` is refused if the track is already in the local catalog, the source is not permitted or the same item is already being processed; local files are not modified.
 
 ### Jobs, History and Settings
 
@@ -151,7 +162,7 @@ Repeating `POST /api/v1/yandex/sync` while a sync is already running with the sa
 | `GET` | `/api/v1/audit` | Safe action log filtered by entity and date | No |
 | `GET` | `/api/v1/settings` | Non-secret deployment parameters and limits | No |
 
-Manual retry creates a linked `retry_of_job_id` record instead of overwriting the original job history. Secrets, tokens and their configuration are neither read nor modified through the API: they exist only in the external secret file or environment.
+Manual retry creates a linked `retry_of_job_id` record instead of overwriting the original job history. Settings are read-only through this API: the endpoint reports non-secret deployment parameters and limits; no settings mutation endpoint is planned in this contract. Secrets, tokens and their configuration are neither read nor modified through the API: they exist only in the external secret file or environment.
 
 ## 4. Background Jobs
 
@@ -163,8 +174,11 @@ Manual retry creates a linked `retry_of_job_id` record instead of overwriting th
 | `review.apply` | `approve`, `reject`, `requeue` from web/API | Worker | Verify status and `revision`, apply decision, move file when required, write history and audit | `review:{id}:{revision}:{action}` |
 | `library.reconcile` | Manual run or maintenance schedule | Worker | Compare `library` with `files`, index missing records, report mismatches, fix unambiguous paths | `library.reconcile:{scope}:{request_id}` plus SHA256 check |
 | `quality.scan` | Import completion or manual run | Worker | Recompute quality, create and update upgrade candidates without replacing files | `quality.scan:{request_id}` |
+| `quality.apply` | Explicit replace command from web/API | Worker | Validate better file for same recording/version, mark old file `replaced` with link, preserve history, delete old copy only with explicit confirmation | `quality.apply:{upgrade_id}:{revision}:{new_file_id}` |
 | `yandex.sync` | Manual run or schedule | Worker and adapter | Fetch favorites, match with catalog, create `sync_run` and `sync_item`, record favorite removals | `yandex.sync:{connection_id}:{request_id}`, active job is not duplicated |
-| `source.fetch` | User request for a `sync_item` or quality candidate | Worker and source adapter | Download a permitted version into temporary staging, validate, atomically place in `inbox`, enqueue `ingest.process` | `source.fetch:{item_id}:{source_id}:{expected_version}` |
+| `source.fetch` | User request for a `sync_item` or quality candidate | Worker and source adapter | Download a permitted version into temporary staging, validate, atomically place in `inbox`, enqueue `ingest.process` | `source.fetch:{subject_id}:{source_id}:{expected_version}` |
+
+`connection_id` is a non-secret configured connection identifier mapped to the worker's external Yandex Music token file. A single-account deployment uses a fixed `default` connection ID; adding another account requires a separate configured connection and secret. The token itself is never stored in catalog tables or job payloads.
 
 ### Job States
 
@@ -253,7 +267,7 @@ After attempts are exhausted, the job becomes `failed_terminal` with a safe erro
 | `jobs`, `job_attempts`, `job_events` | API creates incoming rows; worker manages states and attempts | Web/API, worker | API only inserts commands and reads; worker claims and completes jobs atomically. |
 | `idempotency_keys` | Web/API | Web/API | Stores HTTP command result; cleanup by TTL. |
 | `audit_events` | Append-only: API and worker add events | Web/API, worker | No API updates or deletes. Secrets forbidden. |
-| `sync_run`, `sync_item` | Worker through adapter | Web/API, worker | Removal from favorites never deletes a local file. |
+| `sync_run`, `sync_item` and current monitor tables `yandex_playlists`, `yandex_playlist_items`, `yandex_playlist_runs`, `yandex_playlist_changes`, `yandex_playlist_acquisitions` | Worker through adapter | Web/API, worker | Removal from favorites or playlist never deletes a local file. Current monitor tables are the transitional persistence for playlist monitoring and map to the target `sync_run`/`sync_item` model during migration. |
 | SQLite file `catalog.sqlite3` | Shared database with table ownership | Web/API, worker, migration | WAL, short transactions, one domain writer, backup before migration. |
 | `inbox` | Producers write completed files; worker consumes | Worker, external import scripts | Temporary files are hidden; worker alone moves files and removes empty directories. |
 | `library` | Worker | Navidrome, Music Assistant, worker | Only worker moves and renames; external players read. Simultaneous writer from old `music-catalog` is forbidden. |

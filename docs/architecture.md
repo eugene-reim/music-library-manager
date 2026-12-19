@@ -27,6 +27,8 @@ inbox
 
 Questionable records, damaged files and duplicates go to `quarantine` and `review_queue`. The current worker remains the sole owner of runtime volumes and the database until a separately approved transition to the new architecture.
 
+The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`) and the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI health/meta/artists skeleton). These pieces are transitional: full API contracts, background job orchestration, web UI and Compose service wiring are still future work.
+
 ## Target components
 
 ```text
