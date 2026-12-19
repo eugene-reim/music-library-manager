@@ -20,7 +20,8 @@ secrets/
 cookies.txt
 *.cookies.json
 *.token
-yandex_token*.json
+yandex*token*.json
+.yandex-token-*
 
 # Audio and archives
 *.mp3

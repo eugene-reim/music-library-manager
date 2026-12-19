@@ -25,7 +25,8 @@ node_modules
 **/cookies.txt
 **/*.cookies.json
 **/*.token
-**/yandex_token*.json
+**/yandex*token*.json
+**/.yandex-token-*
 **/*.sqlite3
 **/*.sqlite3-*
 **/*.sqlite3.bak*

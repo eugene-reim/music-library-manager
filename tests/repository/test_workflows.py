@@ -40,6 +40,7 @@ def test_ci_workflow_has_backend_frontend_hygiene_jobs():
     assert set(data["jobs"]) == {"backend", "frontend", "hygiene"}
     for job in data["jobs"].values():
         assert job["runs-on"] == "ubuntu-latest"
+        assert "needs" not in job
     triggers = _triggers(data)
     assert "pull_request" in triggers
     assert "main" in triggers["push"]["branches"]
