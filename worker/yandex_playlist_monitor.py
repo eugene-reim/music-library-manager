@@ -1,23 +1,31 @@
+import argparse
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
-from catalog_core import classify_version, norm_text, now_iso
+from catalog_core import CatalogDB, classify_version, norm_text, now_iso
 from yandex_music_client import (
     PlaylistSnapshot,
+    Token,
+    UrllibTransport,
     YandexAuthError,
     YandexMusicClient,
     YandexMusicError,
+    YandexOAuthClient,
     YandexProtocolError,
     YandexRateLimitError,
     YandexRestrictedError,
     YandexUnavailableError,
+    load_token_file,
+    save_token_file,
 )
 
 
@@ -845,3 +853,235 @@ def poll_playlist(
         "snapshot_hash": stats["snapshot_hash"],
         "acquisitions": acquisition_counts,
     }
+
+
+def _parse_timestamp_epoch(value: Optional[str]) -> Optional[float]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def due_playlists(db: Any, now_epoch: float, *, force: bool = False) -> List[Dict[str, Any]]:
+    due = []
+    for row in list_playlists(db, enabled_only=True):
+        if row["status"] == "requires_reauth" and not force:
+            continue
+        interval = int(row.get("poll_interval_seconds") or 3600)
+        last_checked = _parse_timestamp_epoch(row.get("last_checked_at"))
+        if last_checked is None or now_epoch - last_checked >= interval:
+            due.append(row)
+    return due
+
+
+def run_loop(
+    db: Any,
+    client: Any,
+    inbox_dir: Union[str, Path],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.time,
+    should_stop: Optional[Callable[[], bool]] = None,
+    force: bool = False,
+) -> int:
+    while True:
+        if should_stop is not None and should_stop():
+            return 0
+        due = due_playlists(db, clock(), force=force)
+        for row in due:
+            poll_playlist(
+                db,
+                row["playlist_uuid"],
+                client,
+                inbox_dir,
+                force=force,
+            )
+            if should_stop is not None and should_stop():
+                return 0
+        intervals = [
+            int(row.get("poll_interval_seconds") or 3600)
+            for row in list_playlists(db, enabled_only=True)
+        ]
+        wait_seconds = max(1, min(intervals) if intervals else 60)
+        sleep(wait_seconds)
+
+
+def _database_path(args: argparse.Namespace) -> Path:
+    if getattr(args, "db", None):
+        return Path(args.db)
+    env_file = os.environ.get("MUSIC_DATABASE_FILE")
+    if env_file:
+        return Path(env_file)
+    return Path(os.environ.get("MUSIC_DATABASE_DIR", "/music/database")) / "catalog.sqlite3"
+
+
+def _playlist_uuid(args: argparse.Namespace) -> str:
+    value = getattr(args, "playlist_uuid", None) or os.environ.get("YANDEX_PLAYLIST_UUID") or ""
+    return value.strip()
+
+
+def _add_common_db_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--db", default=None, help="Path to catalog.sqlite3")
+    parser.add_argument(
+        "--inbox",
+        default=os.environ.get("MUSIC_INBOX", "/music/inbox"),
+        help="Directory where completed downloads are placed",
+    )
+
+
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    transport: Optional[UrllibTransport] = None,
+    client_factory: Optional[Callable[[Token], Any]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> int:
+    parser = argparse.ArgumentParser(description="Monitor Yandex Music playlist and acquire new tracks")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    init_parser = subparsers.add_parser("init-auth", help="Run OAuth Device Flow and save token file")
+    init_parser.add_argument("--token-file", default=os.environ.get("YANDEX_MUSIC_TOKEN_FILE"))
+    init_parser.add_argument("--client-id", default=os.environ.get("YANDEX_OAUTH_CLIENT_ID"))
+    init_parser.add_argument("--client-secret", default=os.environ.get("YANDEX_OAUTH_CLIENT_SECRET"))
+    init_parser.add_argument("--device-id", default=None)
+    init_parser.add_argument("--device-name", default="MusicLibraryManager")
+
+    register_parser = subparsers.add_parser("register", help="Register or update a monitored playlist")
+    _add_common_db_args(register_parser)
+    register_parser.add_argument("--playlist-uuid", default=None)
+    register_parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=int(os.environ.get("YANDEX_POLL_INTERVAL_SECONDS", "3600")),
+    )
+    register_parser.add_argument("--title", default=None)
+    register_parser.add_argument("--disabled", action="store_true")
+
+    once_parser = subparsers.add_parser("once", help="Poll a playlist once and process acquisitions")
+    _add_common_db_args(once_parser)
+    once_parser.add_argument("--playlist-uuid", default=None)
+    once_parser.add_argument("--token-file", default=os.environ.get("YANDEX_MUSIC_TOKEN_FILE"))
+    once_parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=int(os.environ.get("YANDEX_POLL_INTERVAL_SECONDS", "3600")),
+    )
+    once_parser.add_argument("--force", action="store_true")
+    once_parser.add_argument("--max-attempts", type=int, default=3)
+
+    run_parser = subparsers.add_parser("run", help="Poll all enabled playlists on their intervals")
+    _add_common_db_args(run_parser)
+    run_parser.add_argument("--token-file", default=os.environ.get("YANDEX_MUSIC_TOKEN_FILE"))
+    run_parser.add_argument("--force", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init-auth":
+            if not args.token_file or not args.client_id:
+                print("error: --token-file and --client-id are required", file=sys.stderr)
+                return 2
+            http_transport = transport or UrllibTransport()
+            oauth = YandexOAuthClient(
+                http_transport,
+                args.client_id,
+                args.client_secret,
+                device_id=args.device_id,
+                device_name=args.device_name,
+                sleep=sleep,
+                clock=clock,
+            )
+
+            def on_code(code: Any) -> None:
+                print(f"Open {code.verification_url} and enter code: {code.user_code}")
+
+            token = oauth.device_auth(on_code)
+            save_token_file(args.token_file, token)
+            print(f"Yandex Music token saved to {args.token_file}")
+            return 0
+
+        if args.command == "register":
+            playlist_uuid = _playlist_uuid(args)
+            if not playlist_uuid:
+                print("error: --playlist-uuid is required", file=sys.stderr)
+                return 2
+            db = CatalogDB(_database_path(args))
+            try:
+                row = register_playlist(
+                    db,
+                    playlist_uuid,
+                    poll_interval_seconds=args.poll_interval,
+                    title=args.title,
+                    enabled=not args.disabled,
+                )
+            finally:
+                db.close()
+            print(json.dumps(row, ensure_ascii=False))
+            return 0
+
+        if args.command == "once":
+            playlist_uuid = _playlist_uuid(args)
+            if not playlist_uuid or not args.token_file:
+                print("error: --playlist-uuid and --token-file are required", file=sys.stderr)
+                return 2
+            token = load_token_file(args.token_file)
+            if client_factory is not None:
+                client = client_factory(token)
+            else:
+                client = YandexMusicClient(transport or UrllibTransport(), token, sleep=sleep)
+            db = CatalogDB(_database_path(args))
+            try:
+                existing = db.conn.execute(
+                    "SELECT id FROM yandex_playlists WHERE playlist_uuid=?",
+                    (playlist_uuid,),
+                ).fetchone()
+                if existing is None:
+                    register_playlist(db, playlist_uuid, poll_interval_seconds=args.poll_interval)
+                result = poll_playlist(
+                    db,
+                    playlist_uuid,
+                    client,
+                    Path(args.inbox),
+                    force=args.force,
+                    max_attempts=args.max_attempts,
+                )
+            finally:
+                db.close()
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("status") == "succeeded" else 1
+
+        if args.command == "run":
+            if not args.token_file:
+                print("error: --token-file is required", file=sys.stderr)
+                return 2
+            token = load_token_file(args.token_file)
+            if client_factory is not None:
+                client = client_factory(token)
+            else:
+                client = YandexMusicClient(transport or UrllibTransport(), token, sleep=sleep)
+            db = CatalogDB(_database_path(args))
+            try:
+                return run_loop(
+                    db,
+                    client,
+                    Path(args.inbox),
+                    sleep=sleep,
+                    should_stop=should_stop,
+                    force=args.force,
+                )
+            finally:
+                db.close()
+    except (YandexMusicError, OSError, ValueError, LookupError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
