@@ -497,6 +497,96 @@ def test_sync_tables_enforce_status_and_uniqueness_constraints(tmp_path):
         connection.close()
 
 
+def test_downgrade_fresh_v2_returns_to_baseline_artists_only(tmp_path):
+    database_path = tmp_path / "fresh-downgrade.sqlite3"
+    config = make_alembic_config(database_path)
+    command.upgrade(config, "head")
+
+    command.downgrade(config, "0001_initial")
+
+    tables = table_names(database_path)
+    assert tables == {"artists", "alembic_version"}
+    connection = sqlite3.connect(database_path)
+    try:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0001_initial"
+    finally:
+        connection.close()
+
+
+def test_downgrade_worker_catalog_restores_old_shape_and_keeps_data(tmp_path):
+    database_path = tmp_path / "worker-downgrade.sqlite3"
+    create_worker_catalog(database_path)
+    config = make_alembic_config(database_path)
+    command.upgrade(config, "head")
+
+    command.downgrade(config, "0001_initial")
+
+    tables = table_names(database_path)
+    assert {"artists", "works", "recordings", "files", "sources", "quality_upgrades", "review_queue"} .issubset(tables)
+    assert {"sync_run", "sync_item"}.isdisjoint(tables)
+    assert {"yandex_playlists", "yandex_playlist_items", "yandex_playlist_runs"}.issubset(tables)
+    assert table_columns(database_path, "sources").keys() == {
+        "id",
+        "file_id",
+        "url",
+        "kind",
+        "notes",
+        "created_at",
+    }
+    assert table_columns(database_path, "sources")["file_id"]["nullable"] is False
+    assert "revision" not in table_columns(database_path, "files")
+    assert "revision" not in table_columns(database_path, "review_queue")
+    assert "revision" not in table_columns(database_path, "quality_upgrades")
+    assert "candidate_file_id" not in table_columns(database_path, "quality_upgrades")
+    assert table_count(database_path, "files") == 2
+    assert table_count(database_path, "sources") == 1
+    assert table_count(database_path, "yandex_playlist_items") == 4
+
+    from catalog_core import CatalogDB
+
+    db = CatalogDB(database_path)
+    try:
+        assert db.counts()["artists"] == 2
+        assert db.pending_reviews()[0]["title"] == "Review Song"
+        assert db.get_override("sha-review")["metadata"] == {"artist": "Artist"}
+    finally:
+        db.close()
+
+
+def test_downgrade_refuses_sources_without_file_id_before_changing_schema(tmp_path):
+    database_path = tmp_path / "worker-orphan-source.sqlite3"
+    create_worker_catalog(database_path)
+    config = make_alembic_config(database_path)
+    command.upgrade(config, "head")
+    connection = sqlite3.connect(database_path)
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        connection.execute(
+            "INSERT INTO sources(quality_upgrade_id, url, kind, created_at) "
+            "VALUES(1, 'https://example.invalid/candidate', 'permitted', ?)",
+            (STAMP,),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(RuntimeError, match="without file_id"):
+        command.downgrade(config, "0001_initial")
+
+    connection = sqlite3.connect(database_path)
+    try:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0002_catalog_v2"
+        assert connection.execute("SELECT COUNT(*) FROM sources WHERE file_id IS NULL").fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_run'"
+        ).fetchone()[0] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='uq_files_one_active_per_recording'"
+        ).fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
 def test_migration_refuses_duplicate_active_files_without_deleting_rows(tmp_path):
     database_path = tmp_path / "duplicates.sqlite3"
     connection = sqlite3.connect(database_path)

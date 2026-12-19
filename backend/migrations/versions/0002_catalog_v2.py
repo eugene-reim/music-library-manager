@@ -457,6 +457,14 @@ def downgrade() -> None:
     tables = _tables()
     worker_catalog = "schema_meta" in tables
 
+    if worker_catalog and "sources" in tables:
+        bind = op.get_bind()
+        orphaned = bind.execute(sa.text("SELECT COUNT(*) FROM sources WHERE file_id IS NULL")).scalar_one()
+        if orphaned:
+            raise RuntimeError(
+                "cannot downgrade catalog schema v2: sources exist without file_id"
+            )
+
     for name in V2_INDEX_NAMES:
         op.execute(f"DROP INDEX IF EXISTS {name}")
 
@@ -480,12 +488,6 @@ def downgrade() -> None:
         return
 
     if "sources" in tables:
-        bind = op.get_bind()
-        orphaned = bind.execute(sa.text("SELECT COUNT(*) FROM sources WHERE file_id IS NULL")).scalar_one()
-        if orphaned:
-            raise RuntimeError(
-                "cannot downgrade catalog schema v2: sources exist without file_id"
-            )
         columns = _columns("sources")
         if {"quality_upgrade_id", "sync_item_id", "evidence_json"}.issubset(columns):
             op.execute("ALTER TABLE sources RENAME TO sources_v2")
