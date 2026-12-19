@@ -88,6 +88,8 @@ def cmd_approve(db, args):
             metadata[key] = value
     if args.flag:
         metadata["version_flags"] = sorted(set(args.flag))
+    if args.accept_distinct:
+        metadata["accept_similar_version"] = True
     print(json.dumps(queue_approval(db, review, metadata), ensure_ascii=False, indent=2))
     return 0
 
@@ -214,6 +216,7 @@ def main(argv=None):
     p_approve.add_argument("--version-type", choices=["original", "slowed", "sped_up", "remix", "acoustic", "instrumental", "live", "radio_edit", "extended", "remaster", "cover", "other"])
     p_approve.add_argument("--base-title")
     p_approve.add_argument("--flag", action="append", help="version flag, may be repeated")
+    p_approve.add_argument("--accept-distinct", action="store_true", help="confirm a user-validated similar version and allow import despite acoustic similarity")
 
     p_reject = sub.add_parser("reject", help="reject a review without deleting the file")
     p_reject.add_argument("review_id", type=int)
