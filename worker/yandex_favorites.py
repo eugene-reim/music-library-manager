@@ -1,20 +1,28 @@
+import argparse
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from uuid import uuid4
 
-from catalog_core import now_iso
+from catalog_core import CatalogDB, now_iso
 from yandex_music_client import (
+    Token,
     Track,
+    UrllibTransport,
     YandexAuthError,
+    YandexMusicClient,
+    YandexMusicError,
     YandexProtocolError,
     YandexRateLimitError,
     YandexUnavailableError,
+    load_token,
 )
 
 
@@ -634,3 +642,234 @@ def refresh_favorites(
         db.conn.rollback()
         _mark_run_failed(db, run_id, "snapshot_write_failed", current_stamp)
         raise
+
+
+def _iso_from_epoch(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def _resolve_loop_interval(value: Optional[int]) -> int:
+    if value is None:
+        return _interval_seconds_from_env()
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("interval_seconds must be a positive integer")
+    return value
+
+
+def _favorites_wait_seconds(
+    db: Any,
+    *,
+    connection_id: str,
+    interval_seconds: int,
+    now_epoch: float,
+) -> float:
+    row = db.conn.execute(
+        "SELECT finished_at, started_at FROM sync_run "
+        "WHERE connection_id=? AND playlist_uuid IS NULL "
+        "AND status IN ('succeeded', 'failed', 'cancelled') "
+        "ORDER BY COALESCE(finished_at, started_at) DESC, id DESC LIMIT 1",
+        (connection_id,),
+    ).fetchone()
+    if row is None:
+        return 0.0
+    timestamp = _parse_iso_epoch(row["finished_at"] or row["started_at"])
+    if timestamp is None:
+        return 0.0
+    remaining = float(interval_seconds) - (float(now_epoch) - timestamp)
+    return max(0.0, min(float(interval_seconds), remaining))
+
+
+def _safe_error_info(error: Exception) -> tuple:
+    if isinstance(error, FavoritesSyncInProgress):
+        return "sync_in_progress", "favorites refresh already in progress"
+    if isinstance(error, FavoritesRunLost):
+        return "run_lost", "favorites run is no longer running"
+    if isinstance(error, FavoritesSyncError):
+        return "favorites_sync_failed", "favorites refresh failed"
+    if isinstance(error, YandexAuthError):
+        return "auth_error", "Yandex Music authorization failed."
+    if isinstance(error, YandexRateLimitError):
+        return "rate_limited", "Yandex Music rate limit exceeded."
+    if isinstance(error, YandexUnavailableError):
+        return "upstream_unavailable", "Yandex Music service is temporarily unavailable."
+    if isinstance(error, YandexProtocolError):
+        return "protocol_error", "Yandex Music returned an invalid response."
+    if isinstance(error, YandexMusicError):
+        return "fetch_failed", "Yandex Music request failed."
+    if isinstance(error, ValueError):
+        return "invalid_argument", str(error) or "invalid argument or configuration"
+    if isinstance(error, sqlite3.Error):
+        return "database_error", "database operation failed."
+    if isinstance(error, OSError):
+        return "file_error", "file operation failed."
+    return "error", "operation failed."
+
+
+def _format_safe_error(error: Exception) -> str:
+    code, message = _safe_error_info(error)
+    return f"error: {code}: {message}"
+
+
+def _log_safe_error(error: Exception) -> None:
+    print(_format_safe_error(error), file=sys.stderr)
+
+
+def run_favorites_loop(
+    db: Any,
+    client: Any,
+    *,
+    connection_id: str = "default",
+    interval_seconds: Optional[int] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.time,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> int:
+    connection_id = _validate_connection_id(connection_id)
+    interval = _resolve_loop_interval(interval_seconds)
+    while True:
+        if should_stop is not None and should_stop():
+            return 0
+        now_epoch = float(clock())
+        if favorites_due(
+            db,
+            connection_id=connection_id,
+            interval_seconds=interval,
+            now_epoch=now_epoch,
+        ):
+            try:
+                refresh_favorites(
+                    db,
+                    client,
+                    connection_id=connection_id,
+                    trigger_type="scheduled",
+                    now=_iso_from_epoch(now_epoch),
+                )
+            except (FavoritesSyncError, YandexMusicError, ValueError, sqlite3.Error) as error:
+                _log_safe_error(error)
+            wait_seconds = float(interval)
+        else:
+            wait_seconds = _favorites_wait_seconds(
+                db,
+                connection_id=connection_id,
+                interval_seconds=interval,
+                now_epoch=now_epoch,
+            )
+        if should_stop is not None and should_stop():
+            return 0
+        if wait_seconds > 0:
+            sleep(wait_seconds)
+
+
+def _parse_cli_interval(value: Optional[str]) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        interval = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError("interval must be a positive integer") from None
+    if interval <= 0:
+        raise ValueError("interval must be a positive integer")
+    return interval
+
+
+def _database_path(args: argparse.Namespace) -> Path:
+    if args.database_file:
+        return Path(args.database_file)
+    env_file = os.environ.get("MUSIC_DATABASE_FILE")
+    if env_file:
+        return Path(env_file)
+    directory = args.database_dir or os.environ.get("MUSIC_DATABASE_DIR", "/music/database")
+    return Path(directory) / "catalog.sqlite3"
+
+
+def _add_cli_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--token-file", default=None)
+    parser.add_argument("--connection-id", default=None)
+    parser.add_argument("--database-dir", default=None)
+    parser.add_argument("--database-file", default=None)
+    parser.add_argument("--interval", default=None)
+
+
+def main(
+    argv: Optional[List[str]] = None,
+    *,
+    transport: Optional[UrllibTransport] = None,
+    client_factory: Optional[Callable[[Token], Any]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.time,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> int:
+    parser = argparse.ArgumentParser(description="Manage Yandex Music favorites snapshots")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    refresh_parser = subparsers.add_parser(
+        "refresh",
+        help="Run one manual favorites refresh",
+    )
+    _add_cli_args(refresh_parser)
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run scheduled favorites refresh loop",
+    )
+    _add_cli_args(run_parser)
+    args = parser.parse_args(argv)
+
+    connection_id = (
+        args.connection_id
+        if args.connection_id is not None
+        else _connection_id_from_env()
+    )
+    try:
+        connection_id = _validate_connection_id(connection_id)
+        interval = _parse_cli_interval(args.interval) if args.command == "run" else None
+    except ValueError as error:
+        print(_format_safe_error(error), file=sys.stderr)
+        return 2
+
+    try:
+        token = load_token(args.token_file)
+        if client_factory is not None:
+            client = client_factory(token)
+        else:
+            client = YandexMusicClient(transport or UrllibTransport(), token, sleep=sleep)
+        db = CatalogDB(_database_path(args))
+        try:
+            if args.command == "refresh":
+                try:
+                    report = refresh_favorites(
+                        db,
+                        client,
+                        connection_id=connection_id,
+                        trigger_type="manual",
+                    )
+                except (FavoritesSyncError, YandexMusicError) as error:
+                    print(_format_safe_error(error), file=sys.stderr)
+                    return 1
+                print(json.dumps(report, ensure_ascii=False))
+                return 0
+            try:
+                return run_favorites_loop(
+                    db,
+                    client,
+                    connection_id=connection_id,
+                    interval_seconds=interval,
+                    sleep=sleep,
+                    clock=clock,
+                    should_stop=should_stop,
+                )
+            except KeyboardInterrupt:
+                return 0
+        finally:
+            db.close()
+    except (FavoritesSyncError, YandexMusicError) as error:
+        print(_format_safe_error(error), file=sys.stderr)
+        return 1 if args.command == "refresh" else 2
+    except ValueError as error:
+        print(_format_safe_error(error), file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError, LookupError) as error:
+        print(_format_safe_error(error), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
