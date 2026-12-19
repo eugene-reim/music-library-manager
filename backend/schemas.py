@@ -3,11 +3,23 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+class WorkerHealthResponse(BaseModel):
+    status: Literal["ready", "busy", "stale", "offline"]
+    worker_id: str | None = None
+    heartbeat_at: str | None = None
+    current_job_id: str | None = None
+    current_job_type: str | None = None
+    last_success_job_id: str | None = None
+    last_success_job_type: str | None = None
+    last_success_at: str | None = None
+
+
 class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
     database: Literal["ok"] = "ok"
     app_name: str
     environment: str
+    worker: WorkerHealthResponse
 
 
 class HealthErrorResponse(BaseModel):
@@ -15,6 +27,7 @@ class HealthErrorResponse(BaseModel):
     database: Literal["error"] = "error"
     app_name: str
     environment: str
+    worker: WorkerHealthResponse
 
 
 class MetaResponse(BaseModel):

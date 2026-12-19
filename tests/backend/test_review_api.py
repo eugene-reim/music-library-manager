@@ -228,6 +228,45 @@ def test_review_state_conflict_and_active_job_conflict(tmp_path):
     assert "queue" in second.json()["detail"].lower() or "job" in second.json()["detail"].lower()
 
 
+def test_retry_scheduled_review_job_blocks_second_command_and_index(tmp_path):
+    app, database_path = make_app(tmp_path)
+    seed_review(database_path, 1)
+    conn = sqlite3.connect(database_path)
+    try:
+        conn.execute(
+            "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
+            "created_at, updated_at) VALUES('job-retry', 'review.apply', 'failed_retryable', '{}', 1, "
+            "'review', '1', ?, ?)",
+            (STAMP, STAMP),
+        )
+        conn.commit()
+        definition = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_jobs_active_review_apply'"
+        ).fetchone()[0].lower()
+        assert "status in ('queued', 'running', 'failed_retryable')" in definition
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
+                "created_at, updated_at) VALUES('job-second', 'review.apply', 'queued', '{}', 1, "
+                "'review', '1', ?, ?)",
+                (STAMP, STAMP),
+            )
+        conn.rollback()
+    finally:
+        conn.close()
+    body = {"artist": "Artist", "title": "Song"}
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/v1/reviews/1/approve", json=body, headers=command_headers("k-retry")
+        )
+    assert response.status_code == 409
+    assert response.headers["content-type"].startswith("application/problem+json")
+    payload = response.json()
+    assert payload["code"] == "review_job_active"
+    assert "job-retry" in payload["detail"]
+    assert "retry" in payload["detail"]
+
+
 def test_date_filter_and_logical_paths_in_responses(tmp_path):
     app, database_path = make_app(tmp_path)
     seed_review(database_path, 1, created_at="2026-01-01T10:00:00+00:00")

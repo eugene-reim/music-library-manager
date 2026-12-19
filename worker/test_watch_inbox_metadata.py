@@ -9,6 +9,7 @@ from unittest import mock
 
 import watch_inbox
 from catalog_core import CatalogDB, classify_version
+from job_runtime import RetryableJobError
 
 
 def make_release(**overrides):
@@ -102,10 +103,12 @@ class WatchInboxMetadataTests(unittest.TestCase):
     def _fake_import(self, target_relative):
         captured = {}
 
-        def fake_import(path, meta, library_root=None):
+        def fake_import(path, meta, library_root=None, before_move=None):
             captured["meta"] = meta
             target = self.library / target_relative
             target.parent.mkdir(parents=True, exist_ok=True)
+            if before_move is not None:
+                before_move(Path(path), target, "library", None)
             shutil.move(str(path), str(target))
             return target
 
@@ -308,16 +311,26 @@ class WatchInboxMetadataTests(unittest.TestCase):
         return self.db.record_import(meta, version, file_info, confidence="seeded_library")
 
     def test_musicbrainz_unavailable_leaves_file_in_inbox_for_retry(self):
-        self._patch("musicbrainz_lookup", side_effect=watch_inbox.MusicBrainzUnavailable("down"))
+        self._patch(
+            "musicbrainz_lookup",
+            side_effect=watch_inbox.MusicBrainzUnavailable("down", retry_after=45),
+        )
         self._patch("import_to_library", side_effect=AssertionError("unavailable match must not import"))
         watch_inbox._seen[str(self.path)] = ((1, 1), 0)
         self.addCleanup(watch_inbox._seen.clear)
 
-        self._process()
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RetryableJobError) as ctx:
+                watch_inbox.process_file(self.path, self.db)
 
+        self.assertEqual(ctx.exception.code, "upstream_unavailable")
+        self.assertEqual(ctx.exception.summary, "MusicBrainz temporarily unavailable.")
+        self.assertEqual(ctx.exception.retry_after, 45)
         self.assertTrue(self.path.is_file())
-        self.assertNotIn(str(self.path), watch_inbox._seen)
+        self.assertIn(str(self.path), watch_inbox._seen)
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 0)
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
 
     def test_decode_failure_quarantines_file(self):

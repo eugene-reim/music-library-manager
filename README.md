@@ -2,7 +2,7 @@
 
 A local assistant service for a home music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-Status: foundation stage. The repository contains the current catalog worker with tested metadata validation, MusicBrainz confidence decisions, English/Russian version classification, protected variant review, configurable duplicate detection/recomputation and quality passport/upgrade queue, the standalone Yandex Music playlist monitor, the backend FastAPI foundation with catalog schema migrations and import review API/worker workflow, the initial SvelteKit `frontend` package, a single-container runtime image with a Compose fragment for the existing `media` project, CI with Python/frontend checks and secret scanning, and documentation for the target product. Full product screens and the target API are not implemented yet.
+Status: foundation stage. The repository contains the current catalog worker with tested metadata validation, MusicBrainz confidence decisions, English/Russian version classification, protected variant review, configurable duplicate detection/recomputation, quality passport/upgrade queue and a persisted retry/lease job runtime with heartbeat health, the standalone Yandex Music playlist monitor, the backend FastAPI foundation with catalog schema migrations and import review API/worker workflow, the initial SvelteKit `frontend` package, a single-container runtime image with a Compose fragment for the existing `media` project, CI with Python/frontend checks and secret scanning, and documentation for the target product. Full product screens and the target API are not implemented yet.
 
 ## What the product should do
 
@@ -65,6 +65,7 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/deployment.md](docs/deployment.md)
 - [docs/duplicate-service.md](docs/duplicate-service.md)
 - [docs/metadata-pipeline.md](docs/metadata-pipeline.md)
+- [docs/job-runtime.md](docs/job-runtime.md)
 - [docs/quality-upgrades.md](docs/quality-upgrades.md)
 - [docs/review-workflow.md](docs/review-workflow.md)
 - [docs/library-contract.md](docs/library-contract.md)

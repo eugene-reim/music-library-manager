@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     frontend_dist_path: Path = Path("frontend/build")
     sqlite_wal: bool = True
     sqlite_busy_timeout_ms: int = Field(default=5000, ge=0)
+    worker_stale_seconds: int = Field(default=300, ge=1)
     debug: bool = False
 
     @field_validator("database_path", "frontend_dist_path", mode="before")

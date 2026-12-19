@@ -133,8 +133,14 @@ Set these in the shell or in a git-ignored `.env` next to `/opt/docker/media/com
 | `MLM_UID` | `1000` | Runtime user ID for both services |
 | `MLM_GID` | `1000` | Runtime group ID for both services |
 | `MUSICBRAINZ_ENABLED` | `1` | Enable MusicBrainz lookup in the worker |
+| `MUSIC_WORKER_ID` | `worker-1` | Worker identity stored in heartbeats and job leases |
+| `MUSIC_WORKER_HEARTBEAT_SECONDS` | `10` | Heartbeat refresh interval and active job lease extension |
+| `MUSIC_JOB_LEASE_SECONDS` | `900` | Lease duration for claimed worker jobs |
+| `MUSIC_INGEST_MAX_ATTEMPTS` | `5` | Maximum attempts for `ingest.process` jobs |
+| `MUSIC_REVIEW_MAX_ATTEMPTS` | `3` | Maximum attempts for `review.apply` jobs |
+| `MLM_WORKER_STALE_SECONDS` | `300` | Web/API heartbeat age threshold before worker status becomes `stale` |
 
-The web service mounts only `database`. The worker mounts `inbox`, `library`, `quarantine`, `database` and `config`.
+The web service mounts only `database`. The worker mounts `inbox`, `library`, `quarantine`, `database` and `config`. The worker also acquires `catalog-worker.lock` in the config directory, registers its heartbeat row, starts the heartbeat thread and marks the row `stopped` on SIGTERM or SIGINT. See [job-runtime.md](job-runtime.md) for retry and recovery rules.
 
 ## Migrations
 
@@ -145,7 +151,7 @@ docker compose -f /opt/docker/media/compose.yml \
   --profile mlm run --rm music-library-web alembic upgrade head
 ```
 
-Verify against a copy of the existing database first. The initial baseline migration adopts a compatible existing `artists` table and rejects incompatible tables.
+Verify against a copy of the existing database first. The initial baseline migration adopts a compatible existing `artists` table and rejects incompatible tables. Revision `0005_worker_runtime` adds `worker_heartbeats`, cancels duplicate active legacy `ingest.process` rows sharing an `entity_id` (keeping the oldest and recording a safe `migration_duplicate` error) and creates the unique active ingest snapshot index; back up the catalog database before applying it.
 
 ## Logs and health
 
@@ -158,6 +164,8 @@ docker logs --tail 100 <container-name>
 
 - `music-library-web` healthcheck calls `GET /api/v1/health` through `python -m backend.healthcheck`.
 - `music-library-worker` healthcheck checks that the worker holds `/config/catalog-worker.lock` through `/app/worker/healthcheck.py`.
+
+`GET /api/v1/health` returns `status`, `database`, `app_name`, `environment` and a `worker` object with `status` (`ready`, `busy`, `stale` or `offline`), `worker_id`, `heartbeat_at`, `current_job_id`, `current_job_type`, `last_success_job_id`, `last_success_job_type` and `last_success_at`. A fresh idle heartbeat is `ready`, a fresh heartbeat with a current job is `busy`, a heartbeat older than `MLM_WORKER_STALE_SECONDS` is `stale`, and a missing row/table, unavailable timestamp or `stopped` row is `offline`. The endpoint still returns HTTP `503` only when SQLite is unavailable, with `worker.status='offline'`; no paths, payloads, tokens or raw errors are returned.
 
 ## Rollback
 
