@@ -21,6 +21,7 @@ def test_defaults():
     assert settings.environment == "development"
     assert settings.api_prefix == "/api/v1"
     assert settings.database_path == Path("/music/database/catalog.sqlite3")
+    assert settings.frontend_dist_path == Path("frontend/build")
     assert settings.database_url == "sqlite:////music/database/catalog.sqlite3"
     assert settings.sqlite_wal is True
     assert settings.sqlite_busy_timeout_ms == 5000
@@ -33,6 +34,7 @@ def test_environment_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("MLM_ENVIRONMENT", "test")
     monkeypatch.setenv("MLM_API_PREFIX", "/api/test")
     monkeypatch.setenv("MLM_DATABASE_PATH", str(database_path))
+    monkeypatch.setenv("MLM_FRONTEND_DIST_PATH", str(tmp_path / "dist"))
     monkeypatch.setenv("MLM_SQLITE_WAL", "false")
     monkeypatch.setenv("MLM_SQLITE_BUSY_TIMEOUT_MS", "1234")
     monkeypatch.setenv("MLM_DEBUG", "true")
@@ -43,6 +45,7 @@ def test_environment_overrides(monkeypatch, tmp_path):
     assert settings.environment == "test"
     assert settings.api_prefix == "/api/test"
     assert settings.database_path == database_path
+    assert settings.frontend_dist_path == tmp_path / "dist"
     assert settings.database_url == f"sqlite:///{database_path.as_posix()}"
     assert settings.sqlite_wal is False
     assert settings.sqlite_busy_timeout_ms == 1234

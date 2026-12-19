@@ -19,6 +19,7 @@ Override values through environment variables or a local `.env` file that is not
 | `MLM_ENVIRONMENT` | `development` | Environment label |
 | `MLM_API_PREFIX` | `/api/v1` | API route prefix |
 | `MLM_DATABASE_PATH` | `/music/database/catalog.sqlite3` | SQLite catalog file path |
+| `MLM_FRONTEND_DIST_PATH` | `frontend/build` | Built SvelteKit static frontend directory |
 | `MLM_SQLITE_WAL` | `true` | Enable SQLite WAL journal mode |
 | `MLM_SQLITE_BUSY_TIMEOUT_MS` | `5000` | SQLite busy timeout in milliseconds |
 | `MLM_DEBUG` | `false` | FastAPI debug mode |
@@ -56,7 +57,7 @@ Available skeleton endpoints under `/api/v1`:
 - `GET /meta`: API version, prefix, application name and environment. No secrets.
 - `GET /artists`: paginated typed artists list using the baseline `artists` table.
 
-The API skeleton is intentionally minimal. Catalog read models and command endpoints are implemented by later issues.
+The API skeleton is intentionally minimal. Catalog read models and command endpoints are implemented by later issues. When `MLM_FRONTEND_DIST_PATH` points to a built SvelteKit `frontend/build` directory containing `index.html`, FastAPI also serves static assets and uses `index.html` as the SPA fallback for client routes while returning 404 for unknown `/api` paths.
 
 ## Development and tests
 

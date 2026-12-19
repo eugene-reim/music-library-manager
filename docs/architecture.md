@@ -33,7 +33,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 ```text
 +---------------------------+
-| React web interface       |
+| SvelteKit web interface   |
 | (browser, /api/v1)        |
 +-------------+-------------+
               |
@@ -71,8 +71,8 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 ### Web UI
 
-- React, TypeScript, Vite, TanStack Query, Tailwind CSS, shadcn/ui and Recharts.
-- Static files are built into the frontend and served by web/API.
+- Svelte 5, SvelteKit in static SPA mode, TypeScript, Tailwind CSS v4, shadcn-svelte tokens and `@tanstack/svelte-query`.
+- Static files are built into `frontend/build` and served by web/API; no separate production Node.js server is used.
 - Talks only to `/api/v1`, does not read SQLite or files and does not store the Yandex Music token.
 - Pages: overview, library, import review queue, quality upgrades, Yandex Music, service status.
 
