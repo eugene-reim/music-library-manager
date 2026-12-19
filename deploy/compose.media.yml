@@ -1,0 +1,75 @@
+services:
+  music-library-web:
+    image: ${MLM_IMAGE:-music-library-manager:0.1.0}
+    profiles: ["mlm"]
+    command: ["/usr/local/bin/mlm-web"]
+    environment:
+      MLM_ENVIRONMENT: production
+      MLM_DATABASE_PATH: /music/database/catalog.sqlite3
+      MLM_FRONTEND_DIST_PATH: /app/frontend/build
+    volumes:
+      - type: bind
+        source: ${MLM_DATABASE_DIR:-/home/eugene/Music/database}
+        target: /music/database
+    ports:
+      - "${MLM_WEB_BIND:-127.0.0.1}:${MLM_WEB_PORT:-8090}:8000"
+    user: "${MLM_UID:-1000}:${MLM_GID:-1000}"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "backend.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  music-library-worker:
+    image: ${MLM_IMAGE:-music-library-manager:0.1.0}
+    profiles: ["mlm"]
+    command: ["/usr/local/bin/mlm-worker"]
+    environment:
+      MUSIC_INBOX: /music/inbox
+      MUSIC_LIBRARY: /music/library
+      MUSIC_QUARANTINE: /music/quarantine
+      MUSIC_DATABASE_DIR: /music/database
+      MUSIC_CONFIG_DIR: /config
+      BEET_CONFIG: /config/config.yaml
+      BEET_BIN: /opt/venv/bin/beet
+      MUSICBRAINZ_ENABLED: ${MUSICBRAINZ_ENABLED:-1}
+    volumes:
+      - type: bind
+        source: ${MLM_INBOX_DIR:-/home/eugene/Music/inbox}
+        target: /music/inbox
+      - type: bind
+        source: ${MLM_LIBRARY_DIR:-/home/eugene/Music/library}
+        target: /music/library
+      - type: bind
+        source: ${MLM_QUARANTINE_DIR:-/home/eugene/Music/quarantine}
+        target: /music/quarantine
+      - type: bind
+        source: ${MLM_DATABASE_DIR:-/home/eugene/Music/database}
+        target: /music/database
+      - type: bind
+        source: ${MLM_CONFIG_DIR:-/opt/docker/media/music-catalog/config}
+        target: /config
+    user: "${MLM_UID:-1000}:${MLM_GID:-1000}"
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python3", "/app/worker/healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
