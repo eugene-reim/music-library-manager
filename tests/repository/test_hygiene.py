@@ -1,5 +1,7 @@
 import fnmatch
+import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -148,3 +150,42 @@ def test_tracked_files_exclude_runtime_artifacts_and_secrets():
     tracked = [item.decode("utf-8") for item in result.stdout.split(b"\0") if item]
     violations = [f"{path}: {_tracked_prohibited_reason(path)}" for path in tracked if _tracked_prohibited_reason(path)]
     assert violations == []
+
+
+def _gitleaks_config():
+    return tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+
+
+def _gitleaks_rules():
+    return {rule["id"]: re.compile(rule["regex"]) for rule in _gitleaks_config()["rules"]}
+
+
+def test_gitleaks_config_extends_defaults_and_defines_secret_rules():
+    config = _gitleaks_config()
+    assert config["extend"]["useDefault"] is True
+    assert {
+        "yandex-music-token",
+        "yandex-oauth-header",
+        "yandex-oauth-client-secret",
+        "cookie-header",
+    }.issubset(_gitleaks_rules())
+
+
+def test_gitleaks_custom_rules_match_realistic_secrets_and_ignore_short_fixtures():
+    rules = _gitleaks_rules()
+    long_token = "A" * 48
+    token_json = '{"access_token": "' + long_token + '", "refresh_token": "' + long_token + '"}'
+    oauth_header = 'Authorization: "OAuth ' + long_token + '"'
+    client_secret = "YANDEX_OAUTH_CLIENT_SECRET=" + "B" * 24
+    cookie_header = "Coo" + "kie: " + "session_id=" + "abcdef1234567890" + "; Path=/"
+
+    assert rules["yandex-music-token"].search(token_json)
+    assert rules["yandex-oauth-header"].search(oauth_header)
+    assert rules["yandex-oauth-client-secret"].search(client_secret)
+    assert rules["cookie-header"].search(cookie_header)
+
+    assert not rules["yandex-music-token"].search('{"access_token": "access-token-secret"}')
+    assert not rules["yandex-oauth-header"].search('"Authorization": "OAuth secret"')
+    assert not rules["yandex-oauth-client-secret"].search("YANDEX_OAUTH_CLIENT_SECRET=secret")
+    assert not rules["cookie-header"].search("Cookie: short")
+

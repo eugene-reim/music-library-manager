@@ -1,0 +1,32 @@
+title = "Music Library Manager secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "yandex-music-token"
+description = "Yandex Music OAuth access or refresh token in JSON"
+regex = '''"(?:access_token|refresh_token)"\s*:\s*"[A-Za-z0-9._~+/=-]{32,}"'''
+keywords = ["access_token", "refresh_token"]
+tags = ["secret", "yandex"]
+
+[[rules]]
+id = "yandex-oauth-header"
+description = "Yandex Music OAuth authorization header"
+regex = '''Authorization["']?\s*[:=]\s*["']?OAuth\s+[A-Za-z0-9._~+/=-]{32,}'''
+keywords = ["OAuth"]
+tags = ["secret", "yandex"]
+
+[[rules]]
+id = "yandex-oauth-client-secret"
+description = "Yandex OAuth client secret assignment"
+regex = '''YANDEX_OAUTH_CLIENT_SECRET\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{16,}'''
+keywords = ["YANDEX_OAUTH_CLIENT_SECRET"]
+tags = ["secret", "yandex"]
+
+[[rules]]
+id = "cookie-header"
+description = "HTTP Cookie header with a non-trivial session value"
+regex = '''(?i)\bCookie\s*:\s*[^\r\n=]+=[^\r\n;]{8,}'''
+keywords = ["Cookie"]
+tags = ["secret", "cookie"]
