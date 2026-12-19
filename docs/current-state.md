@@ -17,6 +17,7 @@
 - Initial `frontend` package: Svelte 5/SvelteKit static SPA with Tailwind/shadcn-svelte tokens, theme toggle, navigation shell, typed API client, TanStack Svelte Query and FastAPI static serving.
 - Container runtime artifacts: one multi-stage Docker image with web/API and worker entrypoints, the `deploy/compose.media.yml` fragment under opt-in profiles, and deployment/rollback documentation. Live host Compose changes are not applied yet.
 - CI and repository hygiene: one GitHub Actions workflow with backend, frontend and hygiene jobs, ruff linting, repository ignore/tracked-file/workflow tests, gitleaks rules for Yandex tokens and cookies, and expanded runtime/secret ignore rules.
+- Catalog schema v2 migration: Alembic revision `0002_catalog_v2` adds revision fields, quality candidate links, source links, `sync_run`/`sync_item` mapping from legacy Yandex monitor tables, and one-active-file constraints; tested on fresh, baseline and existing worker catalog copies with documented backup and rollback.
 
 ## Where runtime data lives
 
@@ -43,4 +44,4 @@ The repository contains only source code, tests and documentation. At repository
 
 ## Immediate goal
 
-Continue the v0.1 foundation: approve and apply the prepared runtime services to the existing `media` Compose project. Catalog schema v2 and full product implementation follow after the foundation tasks.
+Continue the product foundation: approve and apply the prepared runtime services to the existing `media` Compose project, then continue with metadata validation and MusicBrainz enrichment (#8). Apply the catalog schema v2 migration to the live database only after a verified backup and explicit approval.
