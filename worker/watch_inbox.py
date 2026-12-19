@@ -119,6 +119,46 @@ def remove_empty_inbox_dirs():
             pass
 
 
+def _parse_version_flags(value):
+    if isinstance(value, list):
+        return sorted(set(value))
+    try:
+        parsed = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return sorted(set(parsed)) if isinstance(parsed, list) else []
+
+
+def _existing_version_candidate(row):
+    return {
+        "file_id": row["id"],
+        "recording_id": row["recording_id"],
+        "path": row["path"],
+        "title": row["title"],
+        "version_key": row["version_key"],
+        "version_type": row["version_type"],
+        "version_flags": _parse_version_flags(row["version_flags"]),
+        "duration": row["duration"],
+        "sha256": row["sha256"],
+        "quality_label": row["quality_label"],
+    }
+
+
+def _incoming_version_candidate(title, artist, album, version, version_key, duration, sha256, path):
+    return {
+        "title": title,
+        "artist": artist,
+        "album": album,
+        "base_title": version.get("base_title"),
+        "version_type": version.get("version_type"),
+        "version_flags": sorted(set(version.get("flags") or [])),
+        "version_key": version_key,
+        "duration": duration,
+        "sha256": sha256,
+        "source_path": path.relative_to(INBOX).as_posix() if path.is_relative_to(INBOX) else path.name,
+    }
+
+
 def fingerprint_audio(path):
     result = run(["fpcalc", "-raw", "-json", str(path)], timeout=300)
     if result.returncode != 0:
@@ -454,11 +494,35 @@ def process_file(path, db):
     for existing in db.active_fingerprints():
         comparison = compare_fingerprints(new_array, existing["array"])
         if comparison and (best is None or comparison["score"] > best["score"]):
-            best = {**comparison, **{key: existing[key] for key in ("id", "path", "version_key", "title", "recording_id")}}
+            best = {
+                **comparison,
+                **{
+                    key: existing[key]
+                    for key in (
+                        "id",
+                        "path",
+                        "version_key",
+                        "title",
+                        "recording_id",
+                        "version_type",
+                        "version_flags",
+                        "duration",
+                        "sha256",
+                        "quality_label",
+                    )
+                },
+            }
     if best and best["similarity"] >= 0.80 and (
         norm_text(title) == norm_text(best["title"]) or best["version_key"] == version_key or best["similarity"] >= 0.90
     ):
-        details = {"match": best, "version_key": version_key}
+        details = {
+            "match": best,
+            "version_key": version_key,
+            "existing": _existing_version_candidate(best),
+            "incoming": _incoming_version_candidate(
+                title, artist, album, version, version_key, audio["duration"], digest, path
+            ),
+        }
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
         if best["similarity"] >= 0.90 and best["coverage"] >= 0.95 and best["version_key"] == version_key:
@@ -532,6 +596,17 @@ def process_file(path, db):
         quarantine_file(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
                         details={
                             "version_key": final_version_key,
+                            "existing": _existing_version_candidate(collision),
+                            "incoming": _incoming_version_candidate(
+                                meta["title"],
+                                meta["artist_display"],
+                                meta.get("album"),
+                                version,
+                                final_version_key,
+                                audio["duration"],
+                                digest,
+                                path,
+                            ),
                             "existing_file": collision["path"],
                             "existing_title": collision["title"],
                             "metadata_decision": decision,

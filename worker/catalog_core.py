@@ -641,7 +641,8 @@ class CatalogDB:
 
     def active_fingerprints(self):
         rows = self.conn.execute(
-            """SELECT f.id, f.path, f.fingerprint, f.duration, r.version_key, r.title, r.id AS recording_id
+            """SELECT f.id, f.path, f.fingerprint, f.duration, f.sha256, f.quality_label,
+                      r.version_key, r.title, r.version_type, r.version_flags, r.id AS recording_id
                FROM files f JOIN recordings r ON r.id=f.recording_id
                WHERE f.status='active' ORDER BY f.id"""
         ).fetchall()
