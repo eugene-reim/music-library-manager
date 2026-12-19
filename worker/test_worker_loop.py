@@ -454,6 +454,236 @@ class WorkerLoopIngestTests(WorkerLoopTestsBase):
             self.db.conn.execute("SELECT COUNT(*) FROM worker_heartbeats").fetchone()[0], 0
         )
 
+    def test_post_move_exception_defers_to_reconciliation_and_rolls_back_before_retry(self):
+        self._register()
+        self._patch("musicbrainz_lookup", return_value=[make_candidate()])
+        job_id = self._issue_job(self.path)
+        with mock.patch.object(
+            self.db, "record_import", side_effect=RuntimeError("boom after move")
+        ):
+            first = self._run(ready_paths=[], now=STAMP)
+        self.assertEqual(len(first["processed"]), 1)
+        self.assertEqual(first["processed"][0]["status"], "failed_retryable")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_retryable")
+        intent = json.loads(job["result_json"])
+        self.assertEqual(intent["step"], "moving")
+        self.assertEqual(
+            intent["destination"], "library/Artist/2020 - Album/01 Song.flac"
+        )
+        self.assertEqual(job["next_run_at"], STAMP)
+        library_file = self.library / "Artist/2020 - Album/01 Song.flac"
+        self.assertTrue(library_file.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 0
+        )
+
+        self._patch("musicbrainz_lookup", return_value=[make_candidate()])
+        second = self._run(ready_paths=[], now=_after(1))
+        self.assertEqual(len(second["ingest_reconciled"]), 1)
+        self.assertEqual(second["ingest_reconciled"][0]["action"], "rolled_back")
+        self.assertEqual(len(second["processed"]), 1)
+        self.assertEqual(second["processed"][0]["status"], "succeeded")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "succeeded")
+        self.assertTrue(library_file.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 1
+        )
+        self.assertEqual([p for p in self.library.rglob("*.flac")], [library_file])
+
+    def test_catalog_import_committed_before_history_crash_reconciles_as_success(self):
+        self._register()
+        job_id = self._issue_job(self.path)
+        self._patch("musicbrainz_lookup", return_value=[make_candidate()])
+
+        def crash_before_history(*args, **kwargs):
+            raise RuntimeError("crash before history commit")
+
+        with mock.patch.object(CatalogDB, "add_history", side_effect=crash_before_history):
+            first = self._run(ready_paths=[], now=STAMP)
+        self.assertEqual(len(first["processed"]), 1)
+        self.assertEqual(first["processed"][0]["status"], "failed_retryable")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_retryable")
+        self.assertEqual(json.loads(job["result_json"])["step"], "moving")
+        library_file = self.library / "Artist/2020 - Album/01 Song.flac"
+        self.assertTrue(library_file.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0
+        )
+
+        second = self._run(ready_paths=[], now=_after(1))
+        self.assertEqual(len(second["ingest_reconciled"]), 1)
+        reconciled = second["ingest_reconciled"][0]
+        self.assertEqual(reconciled["status"], "succeeded")
+        self.assertEqual(reconciled["action"], "reconciled_success")
+        self.assertEqual(second["processed"], [])
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "succeeded")
+        result_payload = json.loads(job["result_json"])
+        self.assertEqual(result_payload["outcome"], "imported")
+        self.assertEqual(
+            result_payload["library_path"], "library/Artist/2020 - Album/01 Song.flac"
+        )
+        self.assertTrue(library_file.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0
+        )
+        self.assertEqual([p for p in self.library.rglob("*.flac")], [library_file])
+        self.assertEqual([p for p in self.quarantine.rglob("*") if p.is_file()], [])
+
+    def test_internal_error_completion_after_crash_fails_terminal_not_succeeded(self):
+        self._register()
+        job_id = self._issue_job(self.path)
+        self._patch("process_file", side_effect=RuntimeError("boom"))
+        original_fail = watch_inbox._fail_ingest_job
+
+        def crash_before_terminal(*args, **kwargs):
+            if args[3] == "internal_error" and not kwargs.get("retryable"):
+                raise RuntimeError("crash before terminal failure")
+            return original_fail(*args, **kwargs)
+
+        with mock.patch.object(
+            watch_inbox, "_fail_ingest_job", side_effect=crash_before_terminal
+        ):
+            first = self._run(ready_paths=[], now=STAMP)
+        self.assertEqual(len(first["processed"]), 1)
+        self.assertEqual(first["processed"][0]["status"], "error")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(json.loads(job["result_json"])["step"], "moving")
+        quarantined = self.quarantine / "internal_error" / self.path.name
+        self.assertTrue(quarantined.is_file())
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 1
+        )
+        history = self.db.conn.execute(
+            "SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(history["outcome"], "internal_error")
+
+        recovered = watch_inbox.recover_worker_state(
+            self.db,
+            worker_id="worker-new",
+            inbox_root=self.inbox,
+            library_root=self.library,
+            quarantine_root=self.quarantine,
+            now=_after(1),
+        )
+        self.assertEqual(len(recovered["ingest_reconciled"]), 1)
+        result = recovered["ingest_reconciled"][0]
+        self.assertEqual(result["status"], "failed_terminal")
+        self.assertEqual(result["error_code"], "internal_error")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_terminal")
+        self.assertEqual(job["error_code"], "internal_error")
+        self.assertIsNone(job["result_json"])
+        self.assertTrue(quarantined.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(
+            [p for p in self.library.rglob("*") if p.is_file()], []
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 1
+        )
+        later = self._run(ready_paths=[], now=_after(2))
+        self.assertEqual(later["processed"], [])
+        self.assertEqual(later["ingest_reconciled"], [])
+        self.assertEqual(self._job(job_id)["status"], "failed_terminal")
+
+    def test_explicit_roots_override_module_globals_for_import(self):
+        decoy_inbox = self.root / "decoy-inbox"
+        decoy_library = self.root / "decoy-library"
+        decoy_quarantine = self.root / "decoy-quarantine"
+        for directory in (decoy_inbox, decoy_library, decoy_quarantine):
+            directory.mkdir(parents=True, exist_ok=True)
+        self._register()
+        self._patch("musicbrainz_lookup", return_value=[make_candidate()])
+        with mock.patch.object(watch_inbox, "INBOX", decoy_inbox), \
+                mock.patch.object(watch_inbox, "LIBRARY", decoy_library), \
+                mock.patch.object(watch_inbox, "QUARANTINE", decoy_quarantine):
+            imported = self._run(ready_paths=[self.path], now=STAMP)
+        self.assertEqual(imported["processed"][0]["status"], "succeeded")
+        library_file = self.library / "Artist/2020 - Album/01 Song.flac"
+        self.assertTrue(library_file.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual([p for p in decoy_library.rglob("*") if p.is_file()], [])
+        self.assertEqual([p for p in decoy_inbox.rglob("*") if p.is_file()], [])
+
+    def test_explicit_roots_override_module_globals_for_quarantine(self):
+        decoy_inbox = self.root / "decoy-inbox"
+        decoy_library = self.root / "decoy-library"
+        decoy_quarantine = self.root / "decoy-quarantine"
+        for directory in (decoy_inbox, decoy_library, decoy_quarantine):
+            directory.mkdir(parents=True, exist_ok=True)
+        self._register()
+        review_path = self.inbox / "Review - Song.flac"
+        review_path.write_bytes(b"review-bytes")
+        self._patch("musicbrainz_lookup", return_value=[])
+        with mock.patch.object(watch_inbox, "INBOX", decoy_inbox), \
+                mock.patch.object(watch_inbox, "LIBRARY", decoy_library), \
+                mock.patch.object(watch_inbox, "QUARANTINE", decoy_quarantine):
+            reviewed = self._run(ready_paths=[review_path], now=STAMP)
+        self.assertEqual(reviewed["processed"][0]["status"], "succeeded")
+        quarantined = self.quarantine / "metadata_review" / review_path.name
+        self.assertTrue(quarantined.is_file())
+        self.assertFalse(review_path.exists())
+        self.assertEqual([p for p in decoy_quarantine.rglob("*") if p.is_file()], [])
+        review = self.db.conn.execute(
+            "SELECT * FROM review_queue ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(review["inbox_path"], f"inbox/{review_path.name}")
+        self.assertEqual(review["quarantined_path"], str(quarantined))
+        reason = json.loads(
+            quarantined.with_name(quarantined.name + ".reason.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(reason["original_path"], f"inbox/{review_path.name}")
+        self.assertEqual(
+            reason["quarantined_path"],
+            f"quarantine/metadata_review/{review_path.name}",
+        )
+
+    def test_enqueue_ready_files_skips_path_outside_inbox(self):
+        outside = self.root / "outside.flac"
+        outside.write_bytes(b"outside-bytes")
+        created = watch_inbox.enqueue_ready_files(
+            self.db, [outside, self.path], self.inbox, now=STAMP
+        )
+        self.assertEqual(len(created), 1)
+        payload = json.loads(self._job(created[0])["payload_json"])
+        self.assertEqual(payload["inbox_path"], f"inbox/{self.path.name}")
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 1
+        )
+
 
 class WorkerLoopRecoveryTests(WorkerLoopTestsBase):
     def test_startup_recovery_interrupts_unexpired_running_job_and_new_worker_retries(self):
@@ -737,6 +967,216 @@ class WorkerLoopRecoveryTests(WorkerLoopTestsBase):
                 else:
                     self.assertFalse(source.exists())
                     self.assertFalse(destination.exists())
+
+    def test_due_failed_retryable_move_is_reconciled_before_promotion(self):
+        self._register()
+        job_id = self._issue_job(self.path)
+        self.assertIsNotNone(
+            job_runtime.claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        )
+        destination = self.library / "Artist/2020 - Album/01 Song.flac"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(self.path.read_bytes())
+        self.path.unlink()
+        logical = f"inbox/{self.path.name}"
+        job_runtime.record_move_intent(
+            self.db,
+            job_id,
+            "worker-a",
+            {
+                "step": "moving",
+                "source": logical,
+                "inbox_path": logical,
+                "destination": "library/Artist/2020 - Album/01 Song.flac",
+                "kind": "library",
+                "outcome": "imported",
+            },
+            now=STAMP,
+        )
+        failed = job_runtime.fail_job(
+            self.db,
+            job_id,
+            "worker-a",
+            "move_failed",
+            "Could not roll back ingest move to inbox.",
+            retryable=True,
+            retry_after=60,
+            now=STAMP,
+        )
+        self.assertEqual(failed["status"], "failed_retryable")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_retryable")
+        self.assertEqual(job["next_run_at"], _after(60))
+        self.assertEqual(json.loads(job["result_json"])["step"], "moving")
+
+        self._patch("musicbrainz_lookup", return_value=[make_candidate()])
+        due = self._run(ready_paths=[], now=_after(60))
+        self.assertEqual(due["promoted"], [])
+        self.assertEqual(len(due["ingest_reconciled"]), 1)
+        self.assertEqual(due["ingest_reconciled"][0]["action"], "rolled_back")
+        self.assertEqual(len(due["processed"]), 1)
+        self.assertEqual(due["processed"][0]["status"], "succeeded")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "succeeded")
+        self.assertTrue(destination.is_file())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 1
+        )
+
+    def test_repeated_rollback_failure_reschedules_backoff_and_records_failure(self):
+        self._register()
+        job_id = self._issue_job(self.path)
+        self.assertIsNotNone(
+            job_runtime.claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        )
+        destination = self.library / "Artist/2020 - Album/01 Song.flac"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(self.path.read_bytes())
+        self.path.unlink()
+        logical = f"inbox/{self.path.name}"
+        job_runtime.record_move_intent(
+            self.db,
+            job_id,
+            "worker-a",
+            {
+                "step": "moving",
+                "source": logical,
+                "inbox_path": logical,
+                "destination": "library/Artist/2020 - Album/01 Song.flac",
+                "kind": "library",
+                "outcome": "imported",
+            },
+            now=STAMP,
+        )
+        with mock.patch.object(job_runtime.random, "random", return_value=0.0):
+            with mock.patch.object(
+                watch_inbox, "safe_move", side_effect=OSError("disk full")
+            ):
+                first = watch_inbox.reconcile_ingest_moves(
+                    self.db,
+                    inbox_root=self.inbox,
+                    library_root=self.library,
+                    quarantine_root=self.quarantine,
+                    now=STAMP,
+                    only_due=False,
+                )
+            self.assertEqual(first[0]["status"], "failed_retryable")
+            job = self._job(job_id)
+            self.assertEqual(job["status"], "failed_retryable")
+            first_next = job["next_run_at"]
+            self.assertEqual(first_next, _after(30))
+            audits_before = self.db.conn.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE job_id=?", (job_id,)
+            ).fetchone()[0]
+            events_before = self.db.conn.execute(
+                "SELECT COUNT(*) FROM job_events WHERE job_id=?", (job_id,)
+            ).fetchone()[0]
+
+            with mock.patch.object(
+                watch_inbox, "safe_move", side_effect=OSError("disk full")
+            ):
+                second = watch_inbox.reconcile_ingest_moves(
+                    self.db,
+                    inbox_root=self.inbox,
+                    library_root=self.library,
+                    quarantine_root=self.quarantine,
+                    now=_after(5),
+                    only_due=False,
+                )
+        self.assertEqual(second[0]["status"], "failed_retryable")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_retryable")
+        self.assertEqual(job["next_run_at"], _after(35))
+        self.assertGreater(job["next_run_at"], first_next)
+        self.assertEqual(
+            self.db.conn.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE job_id=?", (job_id,)
+            ).fetchone()[0],
+            audits_before + 1,
+        )
+        self.assertEqual(
+            self.db.conn.execute(
+                "SELECT COUNT(*) FROM job_events WHERE job_id=?", (job_id,)
+            ).fetchone()[0],
+            events_before + 1,
+        )
+        attempt = self.db.conn.execute(
+            "SELECT * FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        self.assertEqual(attempt["status"], "failed_retryable")
+        self.assertEqual(attempt["error_code"], "move_failed")
+        self.assertEqual(attempt["error_summary"], "Could not roll back ingest move to inbox.")
+        self.assertTrue(destination.is_file())
+        self.assertFalse(self.path.exists())
+
+    def test_quarantine_rollback_failure_keeps_reason_file_until_move_succeeds(self):
+        self._register()
+        bad_path = self.inbox / "Bad - Song.flac"
+        bad_path.write_bytes(b"bad-audio-bytes")
+        job_id = self._issue_job(bad_path)
+        self.assertIsNotNone(
+            job_runtime.claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        )
+        destination = self.quarantine / "metadata_review" / bad_path.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"bad-audio-bytes")
+        reason_file = destination.with_name(destination.name + ".reason.json")
+        reason_file.write_text(json.dumps({"reason": "metadata_review"}), encoding="utf-8")
+        bad_path.unlink()
+        logical = f"inbox/{bad_path.name}"
+        job_runtime.record_move_intent(
+            self.db,
+            job_id,
+            "worker-a",
+            {
+                "step": "moving",
+                "source": logical,
+                "inbox_path": logical,
+                "destination": f"quarantine/metadata_review/{bad_path.name}",
+                "kind": "quarantine",
+                "reason": "metadata_review",
+                "outcome": "metadata_review",
+            },
+            now=STAMP,
+        )
+        with mock.patch.object(
+            watch_inbox, "safe_move", side_effect=OSError("disk full")
+        ):
+            failed = watch_inbox.reconcile_ingest_moves(
+                self.db,
+                inbox_root=self.inbox,
+                library_root=self.library,
+                quarantine_root=self.quarantine,
+                now=STAMP,
+                only_due=False,
+            )
+        self.assertEqual(failed[0]["status"], "failed_retryable")
+        self.assertTrue(destination.is_file())
+        self.assertTrue(reason_file.is_file())
+        self.assertFalse(bad_path.exists())
+
+        retried = watch_inbox.reconcile_ingest_moves(
+            self.db,
+            inbox_root=self.inbox,
+            library_root=self.library,
+            quarantine_root=self.quarantine,
+            now=_after(5),
+            only_due=False,
+        )
+        self.assertEqual(retried[0]["status"], "queued")
+        self.assertEqual(retried[0]["action"], "rolled_back")
+        self.assertTrue(bad_path.is_file())
+        self.assertFalse(destination.exists())
+        self.assertFalse(reason_file.exists())
+        self.assertEqual(self._job(job_id)["status"], "queued")
 
     def test_heartbeat_thread_keeps_heartbeat_and_lease_fresh_and_loop_stops(self):
         self._patch("musicbrainz_lookup", return_value=[make_candidate()])

@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -40,6 +40,7 @@ from job_runtime import (
     HeartbeatThread,
     RetryableJobError,
     TerminalJobError,
+    calculate_retry_delay,
     claim_next_job,
     enqueue_ingest_job,
     fail_job,
@@ -50,6 +51,7 @@ from job_runtime import (
     load_job,
     mark_worker_stopped,
     parse_retry_after,
+    policy_for,
     promote_due_jobs,
     record_move_intent,
     recover_expired_jobs,
@@ -181,7 +183,8 @@ def _existing_version_candidate(row):
     }
 
 
-def _incoming_version_candidate(title, artist, album, version, version_key, duration, sha256, path):
+def _incoming_version_candidate(title, artist, album, version, version_key, duration, sha256, path, *, inbox_root=None):
+    inbox = Path(inbox_root) if inbox_root is not None else INBOX
     return {
         "title": title,
         "artist": artist,
@@ -192,7 +195,7 @@ def _incoming_version_candidate(title, artist, album, version, version_key, dura
         "version_key": version_key,
         "duration": duration,
         "sha256": sha256,
-        "source_path": path.relative_to(INBOX).as_posix() if path.is_relative_to(INBOX) else path.name,
+        "source_path": path.relative_to(inbox).as_posix() if path.is_relative_to(inbox) else path.name,
     }
 
 
@@ -209,8 +212,9 @@ def fingerprint_audio(path):
     return b"".join(int(value).to_bytes(4, "little", signed=False) for value in values)
 
 
-def unique_quarantine_path(source, reason):
-    destination_dir = QUARANTINE / reason
+def unique_quarantine_path(source, reason, *, quarantine_root=None):
+    quarantine = Path(quarantine_root) if quarantine_root is not None else QUARANTINE
+    destination_dir = quarantine / reason
     destination_dir.mkdir(parents=True, exist_ok=True)
     candidate = destination_dir / source.name
     if not candidate.exists():
@@ -224,11 +228,27 @@ def unique_quarantine_path(source, reason):
     return candidate
 
 
-def quarantine_file(path, reason, db, sha256=None, title=None, artist=None, album=None, details=None, add_review=True, move_intent=None):
-    destination = unique_quarantine_path(path, reason)
-    relative = path.relative_to(INBOX).as_posix() if path.is_relative_to(INBOX) else path.name
+def quarantine_file(
+    path,
+    reason,
+    db,
+    sha256=None,
+    title=None,
+    artist=None,
+    album=None,
+    details=None,
+    add_review=True,
+    move_intent=None,
+    *,
+    inbox_root=None,
+    quarantine_root=None,
+):
+    inbox = Path(inbox_root) if inbox_root is not None else INBOX
+    quarantine = Path(quarantine_root) if quarantine_root is not None else QUARANTINE
+    destination = unique_quarantine_path(path, reason, quarantine_root=quarantine)
+    relative = path.relative_to(inbox).as_posix() if path.is_relative_to(inbox) else path.name
     logical_inbox = f"inbox/{relative}"
-    logical_quarantine = _logical_path_for_file(destination, QUARANTINE, "quarantine")
+    logical_quarantine = _logical_path_for_file(destination, quarantine, "quarantine")
     if move_intent is not None:
         move_intent(path, destination, reason, {"outcome": reason})
     safe_move(path, destination)
@@ -450,11 +470,22 @@ def _outcome(code, *, review_id=None, recording_id=None, file_id=None, library_p
     return result
 
 
-def process_file(path, db, duplicate_config=None, move_intent=None):
+def process_file(path, db, duplicate_config=None, move_intent=None, *, inbox_root=None, library_root=None, quarantine_root=None):
+    inbox = Path(inbox_root) if inbox_root is not None else INBOX
+    library = Path(library_root) if library_root is not None else LIBRARY
+    quarantine = Path(quarantine_root) if quarantine_root is not None else QUARANTINE
+    explicit_roots = inbox != INBOX or quarantine != QUARANTINE
+
+    def _quarantine(*args, **kwargs):
+        if explicit_roots:
+            kwargs.setdefault("inbox_root", inbox)
+            kwargs.setdefault("quarantine_root", quarantine)
+        return quarantine_file(*args, **kwargs)
+
     try:
         audio = validate_audio(path)
     except Exception as error:
-        review_id = quarantine_file(path, "decode_failed", db, details={"error": str(error)}, move_intent=move_intent)
+        review_id = _quarantine(path, "decode_failed", db, details={"error": str(error)}, move_intent=move_intent)
         return _outcome("decode_failed", review_id=review_id)
     tags = audio["tags"]
     parsed = extract_metadata(path, tags)
@@ -462,12 +493,12 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
     artist = parsed.get("artist_display")
     album = parsed.get("album")
     if not title or not artist:
-        review_id = quarantine_file(path, "missing_metadata", db, title=title, artist=artist, album=album, details={"tags_present": sorted(tags.keys())}, move_intent=move_intent)
+        review_id = _quarantine(path, "missing_metadata", db, title=title, artist=artist, album=album, details={"tags_present": sorted(tags.keys())}, move_intent=move_intent)
         return _outcome("missing_metadata", review_id=review_id)
     try:
         digest = sha256_file(path)
     except Exception as error:
-        review_id = quarantine_file(path, "read_failed", db, title=title, artist=artist, album=album, details={"error": str(error)}, move_intent=move_intent)
+        review_id = _quarantine(path, "read_failed", db, title=title, artist=artist, album=album, details={"error": str(error)}, move_intent=move_intent)
         return _outcome("read_failed", review_id=review_id)
     incoming_version = classify_version(title)
     incoming_candidate = _incoming_version_candidate(
@@ -479,12 +510,13 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
         audio["duration"],
         digest,
         path,
+        inbox_root=inbox,
     )
     duplicate_result = exact_duplicate_result(db, digest, incoming_candidate)
     if duplicate_result:
         record_duplicate_result(db, duplicate_result, source="import")
         duplicate = duplicate_result["matched_file"]
-        review_id = quarantine_file(path, "duplicate_exact", db, sha256=digest, title=title, artist=artist, album=album,
+        review_id = _quarantine(path, "duplicate_exact", db, sha256=digest, title=title, artist=artist, album=album,
                                     details={
                                         "existing_file": duplicate["path"],
                                         "existing_file_id": duplicate["file_id"],
@@ -517,11 +549,12 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
         raw_fp = fingerprint_audio(path)
         quality = quality_info(audio["stream"])
     except Exception as error:
-        review_id = quarantine_file(path, "fingerprint_failed", db, sha256=digest, title=title, artist=artist, album=album, details={"error": str(error)}, move_intent=move_intent)
+        review_id = _quarantine(path, "fingerprint_failed", db, sha256=digest, title=title, artist=artist, album=album, details={"error": str(error)}, move_intent=move_intent)
         return _outcome("fingerprint_failed", review_id=review_id)
     new_array = fingerprint_from_raw(raw_fp)
     incoming_candidate = _incoming_version_candidate(
-        title, artist, album, version, version_key, audio["duration"], digest, path
+        title, artist, album, version, version_key, audio["duration"], digest, path,
+        inbox_root=inbox,
     )
     duplicate_result = evaluate_duplicate(
         db,
@@ -564,11 +597,11 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
             db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
         decision = duplicate_result["decision"]
         if decision == "duplicate_acoustic":
-            review_id = quarantine_file(path, "duplicate_acoustic", db, sha256=digest, title=title, artist=artist, album=album, details=details, add_review=False, move_intent=move_intent)
+            review_id = _quarantine(path, "duplicate_acoustic", db, sha256=digest, title=title, artist=artist, album=album, details=details, add_review=False, move_intent=move_intent)
         elif decision == "review_similar_version":
-            review_id = quarantine_file(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details, move_intent=move_intent)
+            review_id = _quarantine(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details, move_intent=move_intent)
         else:
-            review_id = quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details, move_intent=move_intent)
+            review_id = _quarantine(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details, move_intent=move_intent)
         return _outcome(
             decision,
             review_id=review_id,
@@ -618,7 +651,7 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
         evaluation = evaluate_musicbrainz_candidates(parsed, version, audio["duration"], recordings)
         decision = evaluation["decision"]
         if not evaluation["recording"]:
-            review_id = quarantine_file(path, "metadata_review", db, sha256=digest, title=title, artist=artist, album=album,
+            review_id = _quarantine(path, "metadata_review", db, sha256=digest, title=title, artist=artist, album=album,
                                         details={
                                             "version": version,
                                             "musicbrainz_results": len(recordings),
@@ -639,7 +672,7 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
     if collision:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess stopped: version collision")
-        review_id = quarantine_file(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
+        review_id = _quarantine(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
                                     details={
                                         "version_key": final_version_key,
                                         "existing": _existing_version_candidate(collision),
@@ -652,6 +685,7 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
                                             audio["duration"],
                                             digest,
                                             path,
+                                            inbox_root=inbox,
                                         ),
                                         "existing_file": collision["path"],
                                         "existing_title": collision["title"],
@@ -659,7 +693,7 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
                                     }, move_intent=move_intent)
         return _outcome("review_version_collision", review_id=review_id)
     try:
-        final_path = import_to_library(path, meta, LIBRARY, before_move=move_intent)
+        final_path = import_to_library(path, meta, library, before_move=move_intent)
     except Exception as error:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess import failed")
@@ -668,16 +702,16 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
             "metadata_decision": decision,
         }
         if path.exists():
-            review_id = quarantine_file(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details, move_intent=move_intent)
+            review_id = _quarantine(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details, move_intent=move_intent)
             return _outcome("import_failed", review_id=review_id)
-        relative_inbox = path.relative_to(INBOX).as_posix() if path.is_relative_to(INBOX) else path.name
+        relative_inbox = path.relative_to(inbox).as_posix() if path.is_relative_to(inbox) else path.name
         db.add_history(f"inbox/{relative_inbox}", None, digest, "import_failed_after_move", note=json.dumps(details, ensure_ascii=False)[:2000])
         log(f"ERROR import failed after source move: {details}")
         return _outcome("import_failed_after_move")
-    relative_library_path = final_path.relative_to(LIBRARY).as_posix()
+    relative_library_path = final_path.relative_to(library).as_posix()
     file_info = {
         "path": relative_library_path,
-        "source_path": path.relative_to(INBOX).as_posix(),
+        "source_path": path.relative_to(inbox).as_posix() if path.is_relative_to(inbox) else path.name,
         "sha256": sha256_file(final_path),
         "fingerprint": raw_fp,
         "codec": quality["codec"],
@@ -696,7 +730,7 @@ def process_file(path, db, duplicate_config=None, move_intent=None):
         db.mark_override_applied(digest, ids["file_id"])
         db.set_review_status(override["review_id"], "resolved", f"imported manually as {relative_library_path}")
     outcome = "imported_manual" if override else "imported"
-    relative_inbox = path.relative_to(INBOX).as_posix() if path.is_relative_to(INBOX) else path.name
+    relative_inbox = path.relative_to(inbox).as_posix() if path.is_relative_to(inbox) else path.name
     db.add_history(f"inbox/{relative_inbox}", None, digest, outcome, recording_id=ids["recording_id"], file_id=ids["file_id"], note=json.dumps({"library_path": relative_library_path, "mb_recording_id": meta.get("mb_recording_id"), "confidence": confidence, "metadata_decision": decision}, ensure_ascii=False))
     log(f"IMPORTED {relative_library_path} as {meta['artist_display']} - {meta['title']} [{version['version_type']}]")
     return _outcome(
@@ -724,7 +758,6 @@ INGEST_HISTORY_OUTCOMES = frozenset({
     "review_similar_version",
     "review_possible_duplicate",
     "review_version_collision",
-    "internal_error",
 })
 
 
@@ -799,7 +832,8 @@ def _logical_move_destination(destination, *, library_root, quarantine_root):
         return _logical_path_for_file(destination, quarantine_root, "quarantine")
 
 
-def _logical_library_path(value):
+def _logical_library_path(value, *, library_root=None):
+    library = Path(library_root) if library_root is not None else LIBRARY
     text = str(value or "").replace("\\", "/").strip()
     if not text:
         raise ValueError("library path is required")
@@ -807,7 +841,7 @@ def _logical_library_path(value):
         return _normalize_logical_path(text, allowed=("library",))
     if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
         try:
-            return _logical_path_for_file(text, LIBRARY, "library")
+            return _logical_path_for_file(text, library, "library")
         except ValueError as error:
             raise ValueError("library path is unsafe") from error
     return _normalize_logical_path("library/" + text, allowed=("library",))
@@ -894,6 +928,8 @@ def _find_ingest_completion(db, job, logical_inbox):
         "SELECT * FROM review_queue ORDER BY id DESC"
     ).fetchall()
     for row in review_rows:
+        if row["reason"] == "internal_error":
+            continue
         if not _history_inbox_matches(row["inbox_path"], logical_inbox):
             continue
         if not _timestamp_at_or_after(row["created_at"], floor):
@@ -909,7 +945,30 @@ def _find_ingest_completion(db, job, logical_inbox):
     return None
 
 
-def _outcome_result(db, outcome, logical_inbox):
+def _find_ingest_internal_error(db, job, logical_inbox):
+    floor = job.get("created_at")
+    history_rows = db.conn.execute(
+        "SELECT * FROM import_history WHERE outcome='internal_error' ORDER BY id DESC"
+    ).fetchall()
+    for row in history_rows:
+        if not _history_inbox_matches(row["inbox_path"], logical_inbox):
+            continue
+        if not _timestamp_at_or_after(row["created_at"], floor):
+            continue
+        return {"source": "history", "id": row["id"]}
+    review_rows = db.conn.execute(
+        "SELECT * FROM review_queue WHERE reason='internal_error' ORDER BY id DESC"
+    ).fetchall()
+    for row in review_rows:
+        if not _history_inbox_matches(row["inbox_path"], logical_inbox):
+            continue
+        if not _timestamp_at_or_after(row["created_at"], floor):
+            continue
+        return {"source": "review", "id": row["id"]}
+    return None
+
+
+def _outcome_result(db, outcome, logical_inbox, *, library_root=None):
     result = {
         "outcome": str(outcome.get("outcome") or "unknown"),
         "inbox_path": logical_inbox,
@@ -930,18 +989,20 @@ def _outcome_result(db, outcome, logical_inbox):
         if row is not None:
             library_path = row["path"]
     if library_path:
-        result["library_path"] = _logical_library_path(library_path)
+        result["library_path"] = _logical_library_path(
+            library_path, library_root=library_root
+        )
     return result
 
 
-def _completion_result(db, completion, logical_inbox):
+def _completion_result(db, completion, logical_inbox, *, library_root=None):
     outcome = {
         "outcome": completion.get("outcome"),
         "review_id": completion.get("review_id"),
         "recording_id": completion.get("recording_id"),
         "file_id": completion.get("file_id"),
     }
-    return _outcome_result(db, outcome, logical_inbox)
+    return _outcome_result(db, outcome, logical_inbox, library_root=library_root)
 
 
 def _begin_immediate(db):
@@ -1057,16 +1118,17 @@ def _finish_reconciled_success(db, job, result_payload, *, now):
     }
 
 
-def _fail_failed_retryable_terminal(db, job, code, summary, *, now):
+def _fail_failed_retryable_terminal(db, job, code, summary, *, now, clear_result=False):
     stamp = _current_time(now)
     worker_id = job.get("worker_id") or "worker"
     details = {"error_code": code, "error_summary": summary}
+    result_fragment = ", result_json=NULL" if clear_result else ""
     try:
         _begin_immediate(db)
         cursor = db.conn.execute(
             "UPDATE jobs SET status='failed_terminal', error_code=?, "
-            "error_summary=?, next_run_at=NULL, finished_at=?, lease_until=NULL, "
-            "updated_at=? WHERE id=? AND status='failed_retryable'",
+            f"error_summary=?, next_run_at=NULL, finished_at=?, lease_until=NULL, "
+            f"updated_at=?{result_fragment} WHERE id=? AND status='failed_retryable'",
             (code, summary, stamp, stamp, job["id"]),
         )
         if cursor.rowcount != 1:
@@ -1160,7 +1222,11 @@ def enqueue_ready_files(db, paths, inbox_root, *, now=None):
         candidate = Path(path)
         if not candidate.is_file():
             continue
-        logical = _logical_path_for_file(candidate, root, "inbox")
+        try:
+            logical = _logical_path_for_file(candidate, root, "inbox")
+        except ValueError:
+            log("SKIPPED ready file outside the configured inbox")
+            continue
         try:
             stat = candidate.stat()
         except OSError:
@@ -1183,12 +1249,27 @@ def process_ingest_job(
     job_id,
     worker_id,
     *,
-    inbox_root,
-    library_root,
-    quarantine_root,
+    inbox_root=None,
+    library_root=None,
+    quarantine_root=None,
     duplicate_config=None,
     now=None,
 ):
+    inbox = Path(inbox_root) if inbox_root is not None else INBOX
+    library = Path(library_root) if library_root is not None else LIBRARY
+    quarantine = Path(quarantine_root) if quarantine_root is not None else QUARANTINE
+    explicit_roots = (
+        inbox != INBOX or library != LIBRARY or quarantine != QUARANTINE
+    )
+    process_roots = (
+        {
+            "inbox_root": inbox,
+            "library_root": library,
+            "quarantine_root": quarantine,
+        }
+        if explicit_roots
+        else {}
+    )
     job = load_job(db, job_id)
     if job is None:
         raise ValueError(f"job not found: {job_id}")
@@ -1228,9 +1309,9 @@ def process_ingest_job(
     try:
         source = _resolve_logical_path(
             logical_inbox,
-            inbox_root=inbox_root,
-            library_root=library_root,
-            quarantine_root=quarantine_root,
+            inbox_root=inbox,
+            library_root=library,
+            quarantine_root=quarantine,
         )
     except ValueError:
         return _fail_ingest_job(
@@ -1244,14 +1325,39 @@ def process_ingest_job(
             now=now,
         )
     intent = job.get("result") if isinstance(job.get("result"), dict) else {}
-    if intent.get("step") == "moving" or not source.is_file():
+    has_move_intent = intent.get("step") == "moving"
+    if has_move_intent or not source.is_file():
         completion = _find_ingest_completion(db, job, logical_inbox)
         if completion is not None:
-            result_payload = _completion_result(db, completion, logical_inbox)
+            result_payload = _completion_result(
+                db, completion, logical_inbox, library_root=library
+            )
             return _finish_ingest_success(
                 db, job_id, worker_id, result_payload, now=now
             )
+        if _find_ingest_internal_error(db, job, logical_inbox) is not None:
+            return _fail_ingest_job(
+                db,
+                job_id,
+                worker_id,
+                "internal_error",
+                "Ingest handler failed unexpectedly.",
+                retryable=False,
+                logical_inbox=logical_inbox,
+                clear_result=True,
+                now=now,
+            )
     if not source.is_file():
+        if has_move_intent:
+            return _defer_ingest_reconciliation(
+                db,
+                job_id,
+                worker_id,
+                "file_missing",
+                "Inbox source file is missing; move reconciliation pending.",
+                logical_inbox=logical_inbox,
+                now=now,
+            )
         return _fail_ingest_job(
             db,
             job_id,
@@ -1301,13 +1407,13 @@ def process_ingest_job(
             )
 
     def move_intent(source_path, destination, kind, metadata):
-        logical_source = _logical_path_for_file(source_path, inbox_root, "inbox")
+        logical_source = _logical_path_for_file(source_path, inbox, "inbox")
         if logical_source != logical_inbox:
             raise RuntimeError("move source does not match job inbox path")
         logical_destination = _logical_move_destination(
             destination,
-            library_root=library_root,
-            quarantine_root=quarantine_root,
+            library_root=library,
+            quarantine_root=quarantine,
         )
         move_kind = "library" if logical_destination.startswith("library/") else "quarantine"
         intent_record = {
@@ -1329,7 +1435,11 @@ def process_ingest_job(
 
     try:
         outcome = process_file(
-            source, db, duplicate_config, move_intent=move_intent
+            source,
+            db,
+            duplicate_config,
+            move_intent=move_intent,
+            **process_roots,
         )
     except RetryableJobError as error:
         return _fail_ingest_job(
@@ -1365,12 +1475,48 @@ def process_ingest_job(
                     db,
                     details={"error_type": type(error).__name__},
                     move_intent=move_intent,
+                    **(
+                        {
+                            "inbox_root": inbox,
+                            "quarantine_root": quarantine,
+                        }
+                        if explicit_roots
+                        else {}
+                    ),
                 )
                 quarantine_succeeded = True
         except Exception as quarantine_error:
             log(
                 f"ERROR ingest quarantine {job_id}: "
                 f"{type(quarantine_error).__name__}"
+            )
+        if quarantine_succeeded:
+            return _fail_ingest_job(
+                db,
+                job_id,
+                worker_id,
+                "internal_error",
+                "Ingest handler failed unexpectedly.",
+                retryable=False,
+                logical_inbox=logical_inbox,
+                clear_result=True,
+                now=now,
+            )
+        current_job = load_job(db, job_id)
+        current_intent = (
+            current_job.get("result")
+            if current_job is not None and isinstance(current_job.get("result"), dict)
+            else {}
+        )
+        if current_intent.get("step") == "moving" or not source.exists():
+            return _defer_ingest_reconciliation(
+                db,
+                job_id,
+                worker_id,
+                "internal_error",
+                "Ingest handler failed; move reconciliation pending.",
+                logical_inbox=logical_inbox,
+                now=now,
             )
         return _fail_ingest_job(
             db,
@@ -1380,10 +1526,12 @@ def process_ingest_job(
             "Ingest handler failed unexpectedly.",
             retryable=False,
             logical_inbox=logical_inbox,
-            clear_result=quarantine_succeeded,
+            clear_result=True,
             now=now,
         )
-    result_payload = _outcome_result(db, outcome, logical_inbox)
+    result_payload = _outcome_result(
+        db, outcome, logical_inbox, library_root=library
+    )
     return _finish_ingest_success(
         db, job_id, worker_id, result_payload, now=now
     )
@@ -1499,7 +1647,9 @@ def _refresh_queued_snapshot(db, job_id, logical_source, source, now):
         raise
 
 
-def _fail_reconciled_terminal(db, job, code, summary, *, now, logical_inbox=None):
+def _fail_reconciled_terminal(
+    db, job, code, summary, *, now, logical_inbox=None, clear_result=False
+):
     worker_id = job.get("worker_id") or "worker"
     if job["status"] == "running":
         audit = (
@@ -1516,33 +1666,209 @@ def _fail_reconciled_terminal(db, job, code, summary, *, now, logical_inbox=None
             retryable=False,
             now=now,
             audit=audit,
+            clear_result=clear_result,
         )
-    return _fail_failed_retryable_terminal(db, job, code, summary, now=now)
+    return _fail_failed_retryable_terminal(
+        db, job, code, summary, now=now, clear_result=clear_result
+    )
+
+
+def _add_seconds(base, seconds):
+    moment = _parse_timestamp(base) or datetime.fromisoformat(str(base))
+    return (moment + timedelta(seconds=int(seconds))).isoformat(timespec="seconds")
+
+
+def _record_reconcile_retry(
+    db, job, code, summary, *, now, next_run_at, logical_inbox=None
+):
+    stamp = _current_time(now)
+    code_text = str(code)
+    summary_text = str(summary)
+    worker_id = job.get("worker_id") or "worker"
+    from_status = job["status"]
+    policy = policy_for(job["type"])
+    attempt_count = int(job.get("attempt_count") or 0)
+    max_attempts = job.get("max_attempts") or policy.max_attempts
+    details = {
+        "error_code": code_text,
+        "error_summary": summary_text,
+        "attempt_count": attempt_count,
+        "max_attempts": max_attempts,
+        "next_run_at": next_run_at,
+        "retryable": True,
+    }
+    if logical_inbox:
+        details["inbox_path"] = logical_inbox
+    try:
+        _begin_immediate(db)
+        cursor = db.conn.execute(
+            "UPDATE jobs SET status='failed_retryable', error_code=?, "
+            "error_summary=?, next_run_at=?, finished_at=NULL, lease_until=NULL, "
+            "updated_at=? WHERE id=? AND status=?",
+            (code_text, summary_text, next_run_at, stamp, job["id"], from_status),
+        )
+        if cursor.rowcount != 1:
+            current = db.conn.execute(
+                "SELECT status FROM jobs WHERE id=?", (job["id"],)
+            ).fetchone()
+            db.conn.rollback()
+            return {
+                "job_id": job["id"],
+                "status": "rejected",
+                "current_status": current["status"] if current is not None else None,
+                "error_code": code_text,
+                "error_summary": summary_text,
+            }
+        if from_status == "running":
+            db.conn.execute(
+                "UPDATE job_attempts SET status='failed_retryable', error_code=?, "
+                "error_summary=?, finished_at=?, lease_until=NULL "
+                "WHERE job_id=? AND status='running'",
+                (code_text, summary_text, stamp, job["id"]),
+            )
+        else:
+            attempt = db.conn.execute(
+                "SELECT id FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
+                (job["id"],),
+            ).fetchone()
+            if attempt is not None:
+                db.conn.execute(
+                    "UPDATE job_attempts SET error_code=?, error_summary=?, "
+                    "finished_at=?, lease_until=NULL "
+                    "WHERE id=? AND status='failed_retryable'",
+                    (code_text, summary_text, stamp, attempt["id"]),
+                )
+        db.conn.execute(
+            "INSERT INTO job_events(job_id, event, from_status, to_status, "
+            "details_json, created_at) VALUES(?, 'retry_scheduled', ?, "
+            "'failed_retryable', ?, ?)",
+            (
+                job["id"],
+                from_status,
+                json.dumps(details, ensure_ascii=False),
+                stamp,
+            ),
+        )
+        db.conn.execute(
+            "INSERT INTO audit_events(occurred_at, actor_type, actor_id, action, "
+            "entity_type, entity_id, request_id, job_id, outcome, safe_details_json) "
+            "VALUES(?, 'worker', ?, ?, ?, ?, NULL, ?, 'failed', ?)",
+            (
+                stamp,
+                worker_id,
+                f"{job['type']}.failed",
+                job.get("entity_type") or job["type"],
+                job.get("entity_id"),
+                job["id"],
+                json.dumps(details, ensure_ascii=False),
+            ),
+        )
+        db.conn.execute(
+            "UPDATE worker_heartbeats SET last_error_code=?, last_error_summary=?, "
+            "updated_at=? WHERE worker_id=?",
+            (code_text, summary_text, stamp, worker_id),
+        )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+    return {
+        "job_id": job["id"],
+        "status": "failed_retryable",
+        "error_code": code_text,
+        "error_summary": summary_text,
+        "next_run_at": next_run_at,
+    }
 
 
 def _fail_reconciled_retryable(db, job, code, summary, *, now, logical_inbox=None):
-    if job["status"] != "running":
+    if job.get("status") not in ("running", "failed_retryable"):
         return {
             "job_id": job["id"],
-            "status": job["status"],
+            "status": job.get("status"),
             "error_code": code,
             "error_summary": summary,
         }
-    audit = (
-        {"safe_details": {"inbox_path": logical_inbox}}
-        if logical_inbox
-        else None
-    )
-    return fail_job(
+    current = _current_time(now)
+    policy = policy_for(job["type"])
+    delay = calculate_retry_delay(int(job.get("attempt_count") or 0), policy)
+    next_run_at = _add_seconds(current, delay)
+    return _record_reconcile_retry(
         db,
-        job["id"],
-        job.get("worker_id") or "worker",
+        job,
         code,
         summary,
-        retryable=True,
-        now=now,
-        audit=audit,
-        clear_result=False,
+        now=current,
+        next_run_at=next_run_at,
+        logical_inbox=logical_inbox,
+    )
+
+
+def _defer_ingest_reconciliation(
+    db, job_id, worker_id, code, summary, *, logical_inbox=None, now=None
+):
+    job = load_job(db, job_id)
+    if job is None:
+        return {
+            "job_id": job_id,
+            "status": "rejected",
+            "current_status": None,
+            "error_code": code,
+            "error_summary": summary,
+        }
+    if job["status"] != "running" or job.get("worker_id") != worker_id:
+        return {
+            "job_id": job_id,
+            "status": "rejected",
+            "current_status": job["status"],
+            "error_code": code,
+            "error_summary": summary,
+        }
+    current = _current_time(now)
+    return _record_reconcile_retry(
+        db,
+        job,
+        code,
+        summary,
+        now=current,
+        next_run_at=current,
+        logical_inbox=logical_inbox,
+    )
+
+
+def _catalog_import_completion(db, logical_source, logical_destination, *, library_root):
+    if not logical_destination.startswith("library/"):
+        return None
+    relative = logical_destination[len("library/"):]
+    row = db.conn.execute(
+        "SELECT * FROM files WHERE path=? AND status='active' ORDER BY id DESC LIMIT 1",
+        (relative,),
+    ).fetchone()
+    if row is None:
+        return None
+    outcome = "imported_manual" if row["source_type"] == "manual_review" else "imported"
+    db.add_history(
+        logical_source,
+        None,
+        row["sha256"],
+        outcome,
+        recording_id=row["recording_id"],
+        file_id=row["id"],
+        note=json.dumps(
+            {"library_path": relative, "reconciled_from_catalog": True},
+            ensure_ascii=False,
+        )[:2000],
+    )
+    return _outcome_result(
+        db,
+        {
+            "outcome": outcome,
+            "recording_id": row["recording_id"],
+            "file_id": row["id"],
+            "library_path": relative,
+        },
+        logical_source,
+        library_root=library_root,
     )
 
 
@@ -1614,11 +1940,26 @@ def reconcile_ingest_moves(
             continue
         completion = _find_ingest_completion(db, job, logical_source)
         if completion is not None:
-            result_payload = _completion_result(db, completion, logical_source)
+            result_payload = _completion_result(
+                db, completion, logical_source, library_root=library_root
+            )
             result = _finish_reconciled_success(
                 db, job, result_payload, now=current
             )
             result["action"] = "reconciled_success"
+            results.append(result)
+            continue
+        if _find_ingest_internal_error(db, job, logical_source) is not None:
+            result = _fail_reconciled_terminal(
+                db,
+                job,
+                "internal_error",
+                "Ingest handler failed unexpectedly.",
+                now=current,
+                logical_inbox=logical_source,
+                clear_result=True,
+            )
+            result["action"] = "failed_terminal"
             results.append(result)
             continue
         source_exists = source.exists()
@@ -1662,16 +2003,39 @@ def reconcile_ingest_moves(
             result["action"] = "rolled_back"
             results.append(result)
             continue
+        if logical_destination.startswith("library/"):
+            catalog_payload = _catalog_import_completion(
+                db,
+                logical_source,
+                logical_destination,
+                library_root=library_root,
+            )
+            if catalog_payload is not None:
+                result = _finish_reconciled_success(
+                    db, job, catalog_payload, now=current
+                )
+                result["action"] = "reconciled_success"
+                results.append(result)
+                continue
+        reason_file = None
         try:
             if logical_destination.startswith("quarantine/"):
-                reason_file = destination.with_name(
+                candidate = destination.with_name(
                     destination.name + ".reason.json"
                 )
-                if reason_file.exists() and not _review_references_destination(
+                if candidate.exists() and not _review_references_destination(
                     db, destination, quarantine_root
                 ):
-                    reason_file.unlink()
+                    reason_file = candidate
             safe_move(destination, source)
+            if reason_file is not None:
+                try:
+                    reason_file.unlink()
+                except OSError as error:
+                    log(
+                        f"WARN could not remove quarantined reason file "
+                        f"{job['id']}: {type(error).__name__}"
+                    )
             cleanup_root = (
                 library_root
                 if logical_destination.startswith("library/")
@@ -1759,7 +2123,6 @@ def run_worker_iteration(
     if heartbeat is not None and hasattr(heartbeat, "set_current_job"):
         heartbeat.set_current_job(None, None)
     refresh_worker(db, worker_id, status="idle", now=stamp)
-    promoted = promote_due_jobs(db, now=stamp)
     from review_worker import reconcile_review_jobs
 
     review_reconciled = reconcile_review_jobs(
@@ -1773,6 +2136,7 @@ def run_worker_iteration(
         now=stamp,
         only_due=True,
     )
+    promoted = promote_due_jobs(db, now=stamp)
     recovered = recover_expired_jobs(db, now=stamp, startup=False)
     if ready_paths is None:
         if inbox == INBOX:
