@@ -642,6 +642,149 @@ class ReviewWorkerTests(unittest.TestCase):
         attempt = self.db.conn.execute("SELECT * FROM job_attempts WHERE job_id='job-move-exhausted' ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual((attempt["status"], attempt["error_code"]), ("failed_terminal", "move_failed"))
 
+    def test_reconcile_failures_increment_attempts_and_exhaust_after_max_attempts(self):
+        source = self.seed_review()
+        self.queue_job("job-reconcile-exhaust", "approve")
+        claim_review_job(self.db, worker_id="worker-a", now=STAMP)
+        with mock.patch.object(job_runtime.random, "random", return_value=0.0), \
+                mock.patch.object(review_worker, "safe_move", side_effect=OSError("denied")):
+            first = process_review_job(
+                self.db,
+                "job-reconcile-exhaust",
+                worker_id="worker-a",
+                inbox_dir=self.inbox,
+                quarantine_dir=self.quarantine,
+                now=STAMP,
+            )
+        self.assertEqual(first["status"], "failed_retryable")
+        self.assertEqual(first["next_run_at"], _after(5))
+        job = self.db.conn.execute("SELECT * FROM jobs WHERE id='job-reconcile-exhaust'").fetchone()
+        self.assertEqual(job["attempt_count"], 1)
+
+        with mock.patch.object(job_runtime.random, "random", return_value=0.0), \
+                mock.patch.object(review_worker, "safe_move", side_effect=OSError("denied")):
+            second = reconcile_review_jobs(
+                self.db,
+                inbox_dir=self.inbox,
+                quarantine_dir=self.quarantine,
+                now=_after(5),
+                only_due=True,
+            )
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]["status"], "failed_retryable")
+        self.assertEqual(second[0]["error_code"], "move_failed")
+        self.assertEqual(second[0]["next_run_at"], _after(15))
+        job = self.db.conn.execute("SELECT * FROM jobs WHERE id='job-reconcile-exhaust'").fetchone()
+        self.assertEqual((job["status"], job["attempt_count"]), ("failed_retryable", 2))
+        self.assertEqual(job["next_run_at"], _after(15))
+        self.assertEqual(json.loads(job["result_json"])["step"], "moving")
+        review = self.db.conn.execute("SELECT status, revision FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual((review["status"], review["revision"]), ("queued", 2))
+        self.assertTrue(source.is_file())
+        self.assertFalse((self.inbox / source.name).exists())
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 0)
+        attempts = [
+            (row["attempt_number"], row["status"], row["error_code"])
+            for row in self.db.conn.execute(
+                "SELECT attempt_number, status, error_code FROM job_attempts "
+                "WHERE job_id='job-reconcile-exhaust' ORDER BY id"
+            )
+        ]
+        self.assertEqual(
+            attempts,
+            [
+                (1, "failed_retryable", "move_failed"),
+                (2, "failed_retryable", "move_failed"),
+            ],
+        )
+
+        with mock.patch.object(review_worker, "safe_move") as move:
+            self.assertEqual(
+                reconcile_review_jobs(
+                    self.db,
+                    inbox_dir=self.inbox,
+                    quarantine_dir=self.quarantine,
+                    now=_after(14),
+                    only_due=True,
+                ),
+                [],
+            )
+        move.assert_not_called()
+
+        with mock.patch.object(review_worker, "safe_move", side_effect=OSError("denied")):
+            third = reconcile_review_jobs(
+                self.db,
+                inbox_dir=self.inbox,
+                quarantine_dir=self.quarantine,
+                now=_after(15),
+                only_due=True,
+            )
+        self.assertEqual(len(third), 1)
+        self.assertEqual(third[0]["status"], "failed_terminal")
+        self.assertEqual(third[0]["error_code"], "move_failed")
+        job = self.db.conn.execute("SELECT * FROM jobs WHERE id='job-reconcile-exhaust'").fetchone()
+        self.assertEqual((job["status"], job["attempt_count"]), ("failed_terminal", 3))
+        self.assertEqual(job["error_code"], "move_failed")
+        self.assertIsNone(job["next_run_at"])
+        self.assertEqual(job["finished_at"], _after(15))
+        self.assertIsNone(job["result_json"])
+        review = self.db.conn.execute("SELECT status, revision FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual((review["status"], review["revision"]), ("failed", 3))
+        history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "review_failed")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 1)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 0)
+        self.assertIsNone(self.db.get_override("sha-1"))
+        self.assertTrue(source.is_file())
+        self.assertFalse((self.inbox / source.name).exists())
+        attempts = [
+            (row["attempt_number"], row["status"], row["error_code"])
+            for row in self.db.conn.execute(
+                "SELECT attempt_number, status, error_code FROM job_attempts "
+                "WHERE job_id='job-reconcile-exhaust' ORDER BY id"
+            )
+        ]
+        self.assertEqual(
+            attempts,
+            [
+                (1, "failed_retryable", "move_failed"),
+                (2, "failed_retryable", "move_failed"),
+                (3, "failed_terminal", "move_failed"),
+            ],
+        )
+        events = [
+            (row["event"], row["from_status"], row["to_status"])
+            for row in self.db.conn.execute(
+                "SELECT event, from_status, to_status FROM job_events "
+                "WHERE job_id='job-reconcile-exhaust' ORDER BY id"
+            )
+        ]
+        self.assertEqual(
+            events,
+            [
+                ("claimed", "queued", "running"),
+                ("move_intent", "running", "running"),
+                ("retry_scheduled", "running", "failed_retryable"),
+                ("retry_scheduled", "failed_retryable", "failed_retryable"),
+                ("failed", "failed_retryable", "failed_terminal"),
+            ],
+        )
+        audit = self.db.conn.execute("SELECT * FROM audit_events ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((audit["action"], audit["outcome"]), ("review.approve", "failed"))
+        self.assertEqual(json.loads(audit["safe_details_json"])["attempt_count"], 3)
+        self.assertEqual(
+            reconcile_review_jobs(
+                self.db,
+                inbox_dir=self.inbox,
+                quarantine_dir=self.quarantine,
+                now=_after(100),
+                only_due=True,
+            ),
+            [],
+        )
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 1)
+
     def test_move_failure_on_last_attempt_marks_review_failed_terminal(self):
         source = self.seed_review()
         self.queue_job("job-move-last", "approve")

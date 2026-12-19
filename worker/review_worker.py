@@ -677,7 +677,8 @@ def _fail_failed_retryable(
             max_attempts = policy.max_attempts
         if max_attempts <= 0:
             max_attempts = policy.max_attempts
-        attempt_count = int(current_job.get("attempt_count") or 0)
+        previous_attempt_count = int(current_job.get("attempt_count") or 0)
+        attempt_count = previous_attempt_count + 1
         will_retry = bool(retryable) and attempt_count < max_attempts
         if will_retry:
             delay = calculate_retry_delay(attempt_count, policy)
@@ -693,10 +694,18 @@ def _fail_failed_retryable(
                 "retryable": True,
             }
             cursor = db.conn.execute(
-                "UPDATE jobs SET status='failed_retryable', error_code=?, error_summary=?, "
-                "next_run_at=?, finished_at=NULL, lease_until=NULL, updated_at=? "
-                "WHERE id=? AND status='failed_retryable'",
-                (code, summary, next_run_at, stamp, current_job["id"]),
+                "UPDATE jobs SET status='failed_retryable', attempt_count=?, error_code=?, "
+                "error_summary=?, next_run_at=?, finished_at=NULL, lease_until=NULL, updated_at=? "
+                "WHERE id=? AND status='failed_retryable' AND attempt_count=?",
+                (
+                    attempt_count,
+                    code,
+                    summary,
+                    next_run_at,
+                    stamp,
+                    current_job["id"],
+                    previous_attempt_count,
+                ),
             )
         else:
             next_run_at = None
@@ -709,10 +718,19 @@ def _fail_failed_retryable(
                 "max_attempts": max_attempts,
             }
             cursor = db.conn.execute(
-                "UPDATE jobs SET status='failed_terminal', error_code=?, error_summary=?, "
-                "next_run_at=NULL, finished_at=?, lease_until=NULL, updated_at=? "
-                "WHERE id=? AND status='failed_retryable'",
-                (code, summary, stamp, stamp, current_job["id"]),
+                "UPDATE jobs SET status='failed_terminal', attempt_count=?, error_code=?, "
+                "error_summary=?, next_run_at=NULL, finished_at=?, lease_until=NULL, "
+                "updated_at=?, result_json=NULL "
+                "WHERE id=? AND status='failed_retryable' AND attempt_count=?",
+                (
+                    attempt_count,
+                    code,
+                    summary,
+                    stamp,
+                    stamp,
+                    current_job["id"],
+                    previous_attempt_count,
+                ),
             )
         if cursor.rowcount != 1:
             current = db.conn.execute("SELECT status FROM jobs WHERE id=?", (current_job["id"],)).fetchone()
@@ -725,16 +743,21 @@ def _fail_failed_retryable(
                 "error_code": code,
                 "error_summary": summary,
             }
-        attempt = db.conn.execute(
-            "SELECT id FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
-            (current_job["id"],),
-        ).fetchone()
-        if attempt is not None:
-            db.conn.execute(
-                "UPDATE job_attempts SET status=?, error_code=?, error_summary=?, "
-                "finished_at=?, lease_until=NULL WHERE id=?",
-                (target_status, code, summary, stamp, attempt["id"]),
-            )
+        db.conn.execute(
+            "INSERT INTO job_attempts(job_id, attempt_number, worker_id, status, error_code, "
+            "error_summary, started_at, finished_at, lease_until) "
+            "VALUES(?,?,?,?,?,?,?,?,NULL)",
+            (
+                current_job["id"],
+                attempt_count,
+                current_job.get("worker_id") or worker_id,
+                target_status,
+                code,
+                summary,
+                stamp,
+                stamp,
+            ),
+        )
         db.conn.execute(
             "INSERT INTO job_events(job_id, event, from_status, to_status, details_json, created_at) "
             "VALUES(?, ?, 'failed_retryable', ?, ?, ?)",
