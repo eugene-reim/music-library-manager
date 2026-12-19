@@ -18,13 +18,13 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "httpx2>=2.0,<3.0",
+    "mutagen>=1.47,<2.0",
     "numpy>=1.26,<3.0",
     "pytest>=8.0,<10.0",
     "pyyaml>=6.0,<7.0",
     "ruff>=0.14,<1.0",
 ]
 worker = [
-    "beets>=2.0,<3.0",
     "mutagen>=1.47,<2.0",
     "numpy>=1.26,<3.0",
 ]

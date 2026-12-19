@@ -8,7 +8,7 @@
 - SHA256, Chromaprint through `fpcalc`, version classification and unique recording protection.
 - Exact and acoustic duplicate checks.
 - Conservative MusicBrainz matching and a manual `metadata_review` queue.
-- Import through Beets and clean tag writing through Mutagen.
+- In-house library path contract, safe no-overwrite importer and clean tag writing through Mutagen for MP3, FLAC, M4A, OGG and Opus.
 - A separate catalog SQLite database at `/home/eugene/Music/database/catalog.sqlite3`.
 - An administrative CLI for listing, approving, rejecting and requeueing records.
 - Batch bulk import through `bulk_import.py` and `run_bulk_all.py`.
@@ -23,13 +23,14 @@
 - Duplicate detection service: configurable Chromaprint thresholds and offset search, exact/acoustic/similar-version policies, persistent `duplicate_checks` results via Alembic revision `0003_duplicate_checks`, and `--recompute-duplicates` for existing active records.
 - Quality passport and upgrade queue: validated ranks for 24-bit/16-bit Lossless and 320/lower Lossy, Lossy import candidates with linked sources, idempotent `--scan-quality`, explicit replacement preserving recording/version/history with `import_history` audit, and no transcoding or metadata inflation paths.
 - Import review workflow API and worker: Alembic revision `0004_review_workflow` adds jobs/attempts/events/idempotency/audit tables; `/api/v1/reviews` list/detail/approve/reject/requeue with idempotency keys, If-Match revisions and problem+json errors; `worker/review_worker.py` atomically claims jobs, safely moves quarantine files to inbox, enforces stale/duplicate conflict handling and writes audit/history events.
+- Library path and tag contract: `worker/library_contract.py` defines album, compilation and singleton paths with sanitization and replacement stability; `worker/tag_writer.py` covers MP3/FLAC/M4A/OGG/Opus with compilation flag, stale/zero cleanup and cover preservation; `worker/library_import.py` replaces Beets with tag-before-move, no-overwrite library imports.
 
 ## Where runtime data lives
 
 Runtime data is not part of the repository and stays outside git:
 
 - SQLite catalog database.
-- Beets configuration and database.
+- Legacy Beets configuration and database of the old `music-catalog` service until cutover; the new worker does not use them.
 - Queue, reports, backups and logs.
 - Audio files in `inbox`, `library` and `quarantine`.
 
@@ -49,4 +50,4 @@ The repository contains only source code, tests and documentation. At repository
 
 ## Immediate goal
 
-Continue the product foundation: approve and apply the prepared runtime services and catalog schema migrations to the existing `media` Compose project after a verified backup, then continue with metadata validation and path/tag contract (#13).
+Continue the product foundation: approve and apply the prepared runtime services and catalog schema migrations to the existing `media` Compose project after a verified backup, then continue with the next board task.

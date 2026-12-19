@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for the foundation stage. The frontend choices are superseded by ADR 0003; backend, worker, SQLite, packaging and deployment decisions remain accepted.
+Accepted for the foundation stage. The frontend choices are superseded by ADR 0003. The Beets tagging and file movement choice for the new worker is superseded by ADR 0004; backend, SQLite, packaging and deployment decisions remain accepted.
 
 ## Context
 

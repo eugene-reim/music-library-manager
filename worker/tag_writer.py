@@ -1,10 +1,14 @@
+import re
 from pathlib import Path
 
+from library_contract import is_compilation
+from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TXXX, ID3NoHeaderError
+from mutagen.id3 import ID3, TALB, TCMP, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TXXX, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4FreeForm
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
+from mutagen.wave import WAVE
 
 MB_TXXX = {
     "musicbrainz_trackid": "MusicBrainz Track Id",
@@ -12,9 +16,25 @@ MB_TXXX = {
     "musicbrainz_releasegroupid": "MusicBrainz Release Group Id",
 }
 
+VORBIS_TO_META = {
+    "musicbrainz_trackid": "mb_recording_id",
+    "musicbrainz_albumid": "mb_release_id",
+    "musicbrainz_releasegroupid": "mb_releasegroupid",
+}
+
 
 def _clean_text(value):
     return str(value).strip() if value not in (None, "") else None
+
+
+def _clean_date(value):
+    text = _clean_text(value)
+    if not text:
+        return None
+    digits = re.sub(r"\D", "", text)
+    if not digits or set(digits) == {"0"}:
+        return None
+    return text
 
 
 def _int_or_none(value):
@@ -43,11 +63,7 @@ def _cleanup_id3(tags):
             tags.delall("USLT:" + frame.desc)
 
 
-def _write_id3(path, meta):
-    try:
-        tags = ID3(path)
-    except ID3NoHeaderError:
-        tags = ID3()
+def _apply_id3(tags, meta):
     _cleanup_id3(tags)
     values = {
         "TIT2": TIT2,
@@ -65,18 +81,36 @@ def _write_id3(path, meta):
         "TPE2": _clean_text(meta.get("albumartist")),
         "TRCK": str(_int_or_none(meta.get("track")) or "") or None,
         "TPOS": str(_int_or_none(meta.get("disc")) or "") or None,
-        "TDRC": _clean_text(meta.get("release_date")),
+        "TDRC": _clean_date(meta.get("release_date")),
     }
     for frame_id, value in text_values.items():
         tags.delall(frame_id)
         if value:
             tags.add(values[frame_id](encoding=3, text=[value]))
+    tags.delall("TCMP")
+    if is_compilation(meta):
+        tags.add(TCMP(encoding=3, text=["1"]))
     for field, description in MB_TXXX.items():
         tags.delall("TXXX:" + description)
-        value = _clean_text(meta.get(field))
+        value = _clean_text(meta.get(VORBIS_TO_META[field]))
         if value:
             tags.add(TXXX(encoding=3, desc=description, text=[value]))
+
+
+def _write_id3(path, meta):
+    try:
+        tags = ID3(path)
+    except ID3NoHeaderError:
+        tags = ID3()
+    _apply_id3(tags, meta)
     tags.save(path)
+
+
+def _write_container_id3(file_obj, meta):
+    if file_obj.tags is None:
+        file_obj.add_tags()
+    _apply_id3(file_obj.tags, meta)
+    file_obj.save()
 
 
 def _write_vorbis(file_obj, meta):
@@ -90,10 +124,11 @@ def _write_vorbis(file_obj, meta):
         "albumartist": _clean_text(meta.get("albumartist")),
         "tracknumber": str(_int_or_none(meta.get("track")) or "") or None,
         "discnumber": str(_int_or_none(meta.get("disc")) or "") or None,
-        "date": _clean_text(meta.get("release_date")),
+        "date": _clean_date(meta.get("release_date")),
         "musicbrainz_trackid": _clean_text(meta.get("mb_recording_id")),
         "musicbrainz_albumid": _clean_text(meta.get("mb_release_id")),
         "musicbrainz_releasegroupid": _clean_text(meta.get("mb_releasegroupid")),
+        "compilation": "1" if is_compilation(meta) else None,
     }
     for key, value in values.items():
         if value:
@@ -112,7 +147,7 @@ def _write_mp4(file_obj, meta):
         ("\xa9ART", _clean_text(meta.get("artist_display"))),
         ("\xa9alb", _clean_text(meta.get("album"))),
         ("aART", _clean_text(meta.get("albumartist"))),
-        ("\xa9day", _clean_text(meta.get("release_date"))),
+        ("\xa9day", _clean_date(meta.get("release_date"))),
     ]
     for atom, value in values:
         if value:
@@ -129,13 +164,17 @@ def _write_mp4(file_obj, meta):
         tags["disk"] = [(disc, 0)]
     elif "disk" in tags:
         del tags["disk"]
+    if is_compilation(meta):
+        tags["cpil"] = True
+    elif "cpil" in tags:
+        del tags["cpil"]
     freeform = {
         "musicbrainz_trackid": "----:com.apple.iTunes:MusicBrainz Track Id",
         "musicbrainz_albumid": "----:com.apple.iTunes:MusicBrainz Album Id",
         "musicbrainz_releasegroupid": "----:com.apple.iTunes:MusicBrainz Release Group Id",
     }
     for field, key in freeform.items():
-        value = _clean_text(meta.get(field))
+        value = _clean_text(meta.get(VORBIS_TO_META[field]))
         if value:
             tags[key] = [MP4FreeForm(value.encode("utf-8"))]
         elif key in tags:
@@ -146,8 +185,14 @@ def _write_mp4(file_obj, meta):
 def write_tags(path, meta):
     path = Path(path)
     suffix = path.suffix.lower()
-    if suffix in {".mp3", ".wav", ".aif", ".aiff"}:
+    if suffix == ".mp3":
         _write_id3(path, meta)
+        return
+    if suffix == ".wav":
+        _write_container_id3(WAVE(path), meta)
+        return
+    if suffix in {".aif", ".aiff"}:
+        _write_container_id3(AIFF(path), meta)
         return
     if suffix == ".flac":
         _write_vorbis(FLAC(path), meta)

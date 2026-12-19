@@ -17,7 +17,7 @@ Repository files define the image and a Compose fragment for `/opt/docker/media/
 
 ## Image build
 
-The multi-stage `Dockerfile` builds the frontend on Node and installs the backend plus worker tools (`ffmpeg`, `fpcalc`, `beets`, `mutagen`) on Python 3.12. Runtime processes run as UID/GID 1000 by default; Compose overrides this with `MLM_UID` and `MLM_GID`.
+The multi-stage `Dockerfile` builds the frontend on Node and installs the backend plus worker tools (`ffmpeg`, `fpcalc`, `mutagen`) on Python 3.12. The new worker does not include Beets. Runtime processes run as UID/GID 1000 by default; Compose overrides this with `MLM_UID` and `MLM_GID`.
 
 ```sh
 docker build -t music-library-manager:0.1.0 .
@@ -93,7 +93,7 @@ The reference fragment is `deploy/compose.media.yml`. Copy the `music-library-we
      /opt/docker/media/music-catalog/config
    ```
 
-   Set `MLM_UID` and `MLM_GID` to match the existing owner and group used by the `media` stack. The database directory, `catalog.sqlite3` and its `-wal` and `-shm` files must be writable by `MLM_UID`, audio directories must be writable by the worker, and the config directory must contain the existing `config.yaml` and allow creating `catalog-worker.lock`. Get separate approval before changing ownership of shared volumes.
+   Set `MLM_UID` and `MLM_GID` to match the existing owner and group used by the `media` stack. The database directory, `catalog.sqlite3` and its `-wal` and `-shm` files must be writable by `MLM_UID`, audio directories must be writable by the worker, and the config directory must allow creating `catalog-worker.lock`. The legacy `config.yaml` used by the old `music-catalog` service can remain in place; the new worker does not read it. Get separate approval before changing ownership of shared volumes.
 
 4. Merge the services from `deploy/compose.media.yml` into `/opt/docker/media/compose.yml`.
 
@@ -127,7 +127,7 @@ Set these in the shell or in a git-ignored `.env` next to `/opt/docker/media/com
 | `MLM_INBOX_DIR` | `/home/eugene/Music/inbox` | Worker inbox directory |
 | `MLM_LIBRARY_DIR` | `/home/eugene/Music/library` | Worker library directory |
 | `MLM_QUARANTINE_DIR` | `/home/eugene/Music/quarantine` | Worker quarantine directory |
-| `MLM_CONFIG_DIR` | `/opt/docker/media/music-catalog/config` | Worker beets config and lock directory |
+| `MLM_CONFIG_DIR` | `/opt/docker/media/music-catalog/config` | Worker lock directory; legacy service config may remain |
 | `MLM_WEB_BIND` | `127.0.0.1` | Host interface for the web port |
 | `MLM_WEB_PORT` | `8090` | Host port mapped to container port 8000 |
 | `MLM_UID` | `1000` | Runtime user ID for both services |

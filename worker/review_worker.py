@@ -1,13 +1,12 @@
-import errno
 import json
 import os
-import shutil
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from catalog_core import now_iso, sha256_file
+from file_ops import safe_move
 
 DEFAULT_INBOX = Path(os.environ.get("MUSIC_INBOX", "/music/inbox"))
 DEFAULT_QUARANTINE = Path(os.environ.get("MUSIC_QUARANTINE", "/music/quarantine"))
@@ -68,47 +67,6 @@ def _unique_destination(inbox_dir, source, review_id, job_id, reserved_names=Non
         if not candidate.exists() and candidate.name not in reserved_names:
             return candidate
         index += 1
-
-
-def _safe_move(source, destination):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.link(source, destination)
-        try:
-            source.unlink()
-        except Exception:
-            try:
-                destination.unlink()
-            except OSError:
-                pass
-            raise
-        return
-    except OSError as error:
-        if error.errno == errno.EEXIST:
-            raise
-        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
-            raise
-    temporary = destination.parent / f".{destination.name}.tmp-{uuid4().hex}"
-    try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
-            shutil.copyfileobj(input_file, output)
-            output.flush()
-            os.fsync(output.fileno())
-        os.link(temporary, destination)
-        temporary.unlink()
-        try:
-            source.unlink()
-        except Exception:
-            try:
-                destination.unlink()
-            except OSError:
-                pass
-            raise
-    except Exception:
-        if temporary.exists():
-            temporary.unlink()
-        raise
 
 
 def _begin_immediate(db):
@@ -495,7 +453,7 @@ def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarant
         db.conn.rollback()
         return _fail_job(db, job_id, worker_id, "apply_failed", "Review state update failed.", action, review_id)
     try:
-        _safe_move(source, destination)
+        safe_move(source, destination)
     except Exception:
         summary = "Could not move the quarantined file into inbox; check file permissions and worker logs."
         _fail_claimed_review(db, job_id, worker_id, review_id, action, "move_failed", summary)
@@ -545,7 +503,7 @@ def reconcile_review_jobs(db, inbox_dir=None, quarantine_dir=None):
         if not destination.is_file():
             if source.is_file():
                 try:
-                    _safe_move(source, destination)
+                    safe_move(source, destination)
                 except Exception:
                     results.append(_fail_claimed_review(db, job["id"], job.get("worker_id") or "worker", review_id, action, "move_failed", "Could not complete file move during reconciliation."))
                     continue
