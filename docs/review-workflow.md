@@ -1,0 +1,51 @@
+# Import review workflow
+
+Issue #12 adds read and command endpoints for the import review queue plus atomic worker execution. The API never moves files or modifies domain tables directly.
+
+## Schema
+
+Alembic revision `0004_review_workflow` and worker schema v5 add:
+
+- `jobs`: durable commands with type, status, payload/result JSON, review link, revision, idempotency key, attempts, worker lease and error fields;
+- `job_attempts`, `job_events`: execution attempts and state transition history;
+- `idempotency_keys`: method/path/key scoped request hashes and stored responses;
+- `audit_events`: append-only action log with actor, action, entity, request/job IDs, outcome and safe JSON details.
+
+## API endpoints
+
+All endpoints are under `/api/v1`:
+
+- `GET /reviews`: filters `status`, `reason`, `artist`; pagination `limit` (1..200, default 50) and `offset`; returns items with parsed `details`, `revision`, timestamps and total.
+- `GET /reviews/{review_id}`: full review card with `details`, `revision` and `ETag: "<revision>"`.
+- `POST /reviews/{review_id}/approve`: body requires `artist`, `title`; optional `album`, `albumartist`, `track`, `disc`, `date`, `version_type`, `base_title`, `version_flags`.
+- `POST /reviews/{review_id}/reject`: body requires non-empty `note`.
+- `POST /reviews/{review_id}/requeue`: empty or `{}` body.
+
+Every mutating request requires:
+
+- `Idempotency-Key` header: missing returns `400 missing_idempotency_key`; replaying the same key, method, path and body returns the stored `202` response and job ID without creating a second job; same key with a different body returns `409 idempotency_conflict`.
+- `If-Match` header with current review revision (quoted or plain integer): missing returns `428 if_match_required`, malformed returns `400 invalid_if_match`, stale returns `412 stale_revision` with current and provided revisions in `detail`.
+
+The API validates review exists (`404 review_not_found`), review status (`409 review_state_conflict` with allowed statuses) and absence of an active `review.apply` job for the review (`409 review_job_active`). In one transaction it inserts the `review.apply` job, first `job_events` row, idempotency key and accepted `audit_events` row, then returns `202 {"job_id": "...", "status": "queued"}`. The review row and files remain unchanged by the API.
+
+## Error format
+
+Product errors use `application/problem+json` with `type`, `title`, `status`, `detail`, `instance`, `code` and `request_id`; validation errors include an `errors` list with field locations and messages. `detail` states what to correct, such as a stale revision, missing header or invalid field.
+
+## Worker execution
+
+`worker/review_worker.py` provides `claim_review_job(db, worker_id, lease_seconds)` and `process_review_job(db, job_id, worker_id, inbox_dir, quarantine_dir)`.
+
+- Claiming uses SQLite `BEGIN IMMEDIATE`, atomically moves the oldest queued `review.apply` job to `running` with worker ID, lease, incremented attempt count, `job_attempts` row and `claimed` event. Concurrent workers receive at most one claim for a job.
+- Processing re-reads the review and verifies `expected_revision` and allowed status. Stale revision, state conflict, missing review/file or invalid payload moves the job to `failed_terminal` with safe error code/summary and failed audit/attempt/event without moving files.
+- `approve`: updates review to `queued` and increments revision, saves `manual_overrides`, inserts `review_approved` history, creates a queued `ingest.process` job, marks job succeeded and writes succeeded worker audit event.
+- `requeue`: removes `manual_overrides`, updates review to `queued` with incremented revision, inserts `review_requeued_auto` history, creates queued `ingest.process` job and succeeds.
+- `reject`: marks review `rejected` with `resolved_at` and note, inserts `review_rejected` history without moving/deleting the file, and succeeds.
+- Approve and requeue move the quarantine file into `inbox`: same-filesystem `os.replace` when possible, otherwise copy to a hidden temporary file in inbox, atomically replace the destination, then unlink source. Destination name collisions receive a timestamped name. A duplicate or stale second job never moves the file twice.
+- `run_review_jobs(db, ...)` loops claim/process for queued jobs.
+
+## Tests
+
+- `tests/backend/test_migration_v4.py`: fresh/worker upgrade and downgrade of operational tables.
+- `tests/backend/test_review_api.py`: list/detail/filter/pagination/ETag, approve/reject/requeue jobs, idempotent replay/conflict, missing headers, stale revision, validation and state/job conflicts, audit and idempotency rows, unchanged review.
+- `worker/test_review_worker.py`: approve/reject/requeue transitions, file moves, override/history/audit/ingest jobs, concurrent claim, duplicate/stale job failure without double move.
