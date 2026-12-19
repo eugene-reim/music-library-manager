@@ -17,15 +17,16 @@ class Settings(BaseSettings):
     environment: str = "development"
     api_prefix: str = "/api/v1"
     database_path: Path = Path("/music/database/catalog.sqlite3")
+    frontend_dist_path: Path = Path("frontend/build")
     sqlite_wal: bool = True
     sqlite_busy_timeout_ms: int = Field(default=5000, ge=0)
     debug: bool = False
 
-    @field_validator("database_path", mode="before")
+    @field_validator("database_path", "frontend_dist_path", mode="before")
     @classmethod
-    def validate_database_path(cls, value):
+    def validate_paths_not_empty(cls, value):
         if value is None or str(value).strip() == "":
-            raise ValueError("database_path must not be empty")
+            raise ValueError("path setting must not be empty")
         return value
 
     @field_validator("api_prefix")

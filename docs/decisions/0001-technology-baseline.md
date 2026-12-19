@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for the foundation stage.
+Accepted for the foundation stage. The frontend choices are superseded by ADR 0003; backend, worker, SQLite, packaging and deployment decisions remain accepted.
 
 ## Context
 
@@ -12,7 +12,7 @@ A modern local service is needed for a home music library: cataloging, metadata 
 
 - Backend: Python 3.12, FastAPI, Pydantic, SQLAlchemy 2, Alembic, SQLite WAL.
 - Worker: Python, the existing catalog pipeline and Beets as a tagging and file movement tool.
-- Frontend: React, TypeScript, Vite, TanStack Query, Tailwind CSS, shadcn/ui, Recharts.
+- Frontend: React, TypeScript, Vite, TanStack Query, Tailwind CSS, shadcn/ui, Recharts. Superseded by ADR 0003 (Svelte 5, SvelteKit, Tailwind CSS v4, shadcn-svelte, TanStack Svelte Query).
 - Packaging: one Docker image with entrypoints for web/API and worker.
 - Deployment: services join the existing `media` Compose project, with no new independent stack.
 - Yandex Music: a minimal in-house implementation of the required API operations, without dependency on `yandex-music-downloader`.

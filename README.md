@@ -2,7 +2,7 @@
 
 A local assistant service for a home music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-Status: foundation stage. The repository contains the current catalog worker, the standalone Yandex Music playlist monitor, the initial `backend` package with FastAPI/SQLAlchemy/Alembic skeleton, and documentation for the target product. The web interface and full target API are not implemented yet.
+Status: foundation stage. The repository contains the current catalog worker, the standalone Yandex Music playlist monitor, the initial `backend` package with FastAPI/SQLAlchemy/Alembic skeleton, the initial SvelteKit `frontend` package, and documentation for the target product. Full product screens and the target API are not implemented yet.
 
 ## What the product should do
 
@@ -24,17 +24,18 @@ Planned foundation:
 - Python worker and API.
 - A separate catalog SQLite database in WAL mode.
 - FastAPI for the API and serving the built frontend.
-- React, TypeScript and Vite for the web interface.
+- Svelte 5, SvelteKit, TypeScript, Tailwind CSS and shadcn-svelte for the web interface.
 - One Docker image with different entrypoints for web/API and worker.
 - Deployment in the existing `media` Compose project, without a new independent stack.
 - A minimal in-house Yandex Music client without a third-party downloader dependency.
 
-Details: [docs/architecture.md](docs/architecture.md), [docs/api-contracts.md](docs/api-contracts.md), [ADR 0001](docs/decisions/0001-technology-baseline.md) and [ADR 0002](docs/decisions/0002-api-boundaries-and-data-flow.md).
+Details: [docs/architecture.md](docs/architecture.md), [docs/api-contracts.md](docs/api-contracts.md), [ADR 0001](docs/decisions/0001-technology-baseline.md), [ADR 0002](docs/decisions/0002-api-boundaries-and-data-flow.md) and [ADR 0003](docs/decisions/0003-sveltekit-frontend.md).
 
 ## Repository layout
 
 ```text
 backend/   FastAPI, settings, SQLAlchemy/Alembic baseline and backend tests
+frontend/  SvelteKit static SPA, Tailwind/shadcn-svelte and frontend tests
 worker/    current catalog worker, playlist monitor and their tests
 tools/     operational bulk import scripts
 docs/      vision, architecture, data model and workflow
@@ -62,8 +63,10 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/github-workflow.md](docs/github-workflow.md)
 - [docs/yandex-playlist-monitor.md](docs/yandex-playlist-monitor.md)
 - [backend/README.md](backend/README.md)
+- [frontend/README.md](frontend/README.md)
 - [ADR 0001: technology baseline](docs/decisions/0001-technology-baseline.md)
 - [ADR 0002: API boundaries, background jobs and data ownership](docs/decisions/0002-api-boundaries-and-data-flow.md)
+- [ADR 0003: SvelteKit frontend stack](docs/decisions/0003-sveltekit-frontend.md)
 
 ## Development
 
@@ -71,6 +74,17 @@ The current worker has its own instructions in [worker/README.md](worker/README.
 
 ```sh
 python3 -m unittest discover -s worker -p 'test_*.py'
+```
+
+Frontend development setup, API proxy and checks are documented in [frontend/README.md](frontend/README.md):
+
+```sh
+cd frontend
+npm ci
+npm run lint
+npm run typecheck
+npm test
+npm run build
 ```
 
 Backend development setup, environment variables, migrations and tests are documented in [backend/README.md](backend/README.md):
@@ -83,4 +97,4 @@ python -m pytest tests/backend
 MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic upgrade head
 ```
 
-Full web interface and target deployment instructions will appear in later stages.
+FastAPI serves the built `frontend/build` SPA in production; no separate Node.js production server is required. Full web interface screens and deployment instructions will appear in later stages.

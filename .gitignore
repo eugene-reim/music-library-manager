@@ -47,6 +47,8 @@ htmlcov/
 
 # Node and frontend builds
 node_modules/
+.svelte-kit/
+frontend/build/
 dist/
 .vite/
 coverage/

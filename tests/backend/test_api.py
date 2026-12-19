@@ -6,16 +6,19 @@ from backend.main import create_app
 from backend.models import Base, Artist
 
 
-def make_settings(tmp_path):
-    return Settings(
-        _env_file=None,
-        app_name="Test Library",
-        environment="test",
-        api_prefix="/api/v1",
-        database_path=tmp_path / "catalog.sqlite3",
-        sqlite_wal=True,
-        sqlite_busy_timeout_ms=1000,
-    )
+def make_settings(tmp_path, **overrides):
+    values = {
+        "_env_file": None,
+        "app_name": "Test Library",
+        "environment": "test",
+        "api_prefix": "/api/v1",
+        "database_path": tmp_path / "catalog.sqlite3",
+        "frontend_dist_path": tmp_path / "frontend-build",
+        "sqlite_wal": True,
+        "sqlite_busy_timeout_ms": 1000,
+    }
+    values.update(overrides)
+    return Settings(**values)
 
 
 def test_health_endpoint_reports_database_ok(tmp_path):
@@ -109,3 +112,39 @@ def test_openapi_contains_typed_api_skeleton(tmp_path):
     components = schema["components"]["schemas"]
     for name in ("HealthResponse", "MetaResponse", "ArtistListResponse", "ArtistResponse"):
         assert name in components
+
+
+def test_serves_built_frontend_and_spa_fallback_without_masking_api_404(tmp_path):
+    dist = tmp_path / "frontend-build"
+    (dist / "_app" / "immutable").mkdir(parents=True)
+    (dist / "index.html").write_text(
+        '<!doctype html><html><body><div id="root">Svelte app shell</div></body></html>',
+        encoding="utf-8",
+    )
+    (dist / "_app" / "immutable" / "app.js").write_text("console.log('frontend');", encoding="utf-8")
+    app = create_app(make_settings(tmp_path))
+
+    with TestClient(app) as client:
+        root = client.get("/")
+        spa_route = client.get("/library")
+        asset = client.get("/_app/immutable/app.js")
+        missing_api = client.get("/api/v1/does-not-exist")
+
+    assert root.status_code == 200
+    assert "text/html" in root.headers["content-type"]
+    assert "Svelte app shell" in root.text
+    assert spa_route.status_code == 200
+    assert "Svelte app shell" in spa_route.text
+    assert asset.status_code == 200
+    assert "console.log('frontend')" in asset.text
+    assert missing_api.status_code == 404
+    assert "Svelte app shell" not in missing_api.text
+
+
+def test_api_still_works_without_built_frontend(tmp_path):
+    app = create_app(make_settings(tmp_path))
+    with TestClient(app) as client:
+        health = client.get("/api/v1/health")
+        missing_frontend = client.get("/library")
+    assert health.status_code == 200
+    assert missing_frontend.status_code == 404
