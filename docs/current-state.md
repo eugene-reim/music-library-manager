@@ -16,6 +16,7 @@
 - Initial `backend` package: FastAPI app factory, Pydantic settings, SQLAlchemy 2/Alembic baseline, SQLite WAL configuration and typed health, meta and artists skeleton endpoints.
 - Initial `frontend` package: Svelte 5/SvelteKit static SPA with Tailwind/shadcn-svelte tokens, theme toggle, navigation shell, typed API client, TanStack Svelte Query and FastAPI static serving.
 - Container runtime artifacts: one multi-stage Docker image with web/API and worker entrypoints, the `deploy/compose.media.yml` fragment under opt-in profiles, and deployment/rollback documentation. Live host Compose changes are not applied yet.
+- CI and repository hygiene: one GitHub Actions workflow with backend, frontend and hygiene jobs, ruff linting, repository ignore/tracked-file/workflow tests, gitleaks rules for Yandex tokens and cookies, and expanded runtime/secret ignore rules.
 
 ## Where runtime data lives
 
@@ -42,4 +43,4 @@ The repository contains only source code, tests and documentation. At repository
 
 ## Immediate goal
 
-Continue the v0.1 foundation: approve and apply the prepared runtime services to the existing `media` Compose project, then add CI hardening and security checks. Catalog schema v2 and full product implementation follow after the foundation tasks.
+Continue the v0.1 foundation: approve and apply the prepared runtime services to the existing `media` Compose project. Catalog schema v2 and full product implementation follow after the foundation tasks.
