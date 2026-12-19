@@ -361,6 +361,25 @@ class MusicBrainzDecisionTests(unittest.TestCase):
             rejected["decision"]["evidence"]["candidates"][0]["reasons"],
         )
 
+    def test_manual_override_decision_has_timestamp_reason_and_evidence(self):
+        metadata = make_metadata()
+        version = classify_version(metadata["title"])
+        decision = metadata_pipeline.manual_override_decision(
+            metadata,
+            version,
+            200.0,
+            {"title": "Manual Title", "artist": "Manual Artist"},
+            decided_at=DECIDED_AT,
+        )
+        self.assertEqual(decision["outcome"], "matched")
+        self.assertEqual(decision["confidence"], "manual_review")
+        self.assertEqual(decision["reason_code"], "manual_override")
+        self.assertEqual(decision["decided_at"], DECIDED_AT)
+        self.assertEqual(decision["matched"]["recording_id"], None)
+        self.assertEqual(decision["evidence"]["override"], {"title": "Manual Title", "artist": "Manual Artist"})
+        self.assertEqual(decision["evidence"]["input"]["version"]["version_type"], "original")
+        json.dumps(decision)
+
     def test_generates_utc_timestamp_when_not_provided(self):
         metadata = make_metadata()
         result = metadata_pipeline.evaluate_musicbrainz_candidates(

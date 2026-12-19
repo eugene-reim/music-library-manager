@@ -22,11 +22,15 @@ from catalog_core import (
     fingerprint_from_raw,
     norm_text,
     quality_info,
-    select_musicbrainz_candidate,
     sha256_file,
     split_artists,
 )
-from metadata_pipeline import extract_metadata, validate_audio
+from metadata_pipeline import (
+    evaluate_musicbrainz_candidates,
+    extract_metadata,
+    manual_override_decision,
+    validate_audio,
+)
 
 INBOX = Path(os.environ.get("MUSIC_INBOX", "/music/inbox"))
 LIBRARY = Path(os.environ.get("MUSIC_LIBRARY", "/music/library"))
@@ -467,8 +471,8 @@ def process_file(path, db):
         else:
             quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details)
         return
-    confidence = "manual_review" if override else "musicbrainz_exact"
     if override:
+        confidence = "manual_review"
         om = override["metadata"]
         artists = [{"name": name, "role": "primary", "musicbrainz_id": None} for name in split_artists(artist)]
         if not artists:
@@ -490,6 +494,12 @@ def process_file(path, db):
             "track": om.get("track"),
             "disc": om.get("disc"),
         }
+        decision = manual_override_decision(
+            {**parsed, "title": title, "artist_display": artist, "album": album},
+            version,
+            audio["duration"],
+            om,
+        )
     else:
         try:
             search_artist = (split_artists(artist) or [artist])[0]
@@ -498,26 +508,49 @@ def process_file(path, db):
             log(f"RETRY {path.name}: MusicBrainz unavailable: {error}")
             _seen.pop(str(path), None)
             return
-        selected = select_musicbrainz_candidate(recordings, title, artist, audio["duration"], album=album)
-        if not selected:
+        evaluation = evaluate_musicbrainz_candidates(parsed, version, audio["duration"], recordings)
+        decision = evaluation["decision"]
+        if not evaluation["recording"]:
             quarantine_file(path, "metadata_review", db, sha256=digest, title=title, artist=artist, album=album,
-                            details={"version": version, "musicbrainz_results": len(recordings), "duration": audio["duration"]})
+                            details={
+                                "version": version,
+                                "musicbrainz_results": len(recordings),
+                                "duration": audio["duration"],
+                                "metadata_decision": decision,
+                            })
             return
-        meta = build_meta_from_mb(version["base_title"], title, audio["duration"], selected)
+        meta = build_meta_from_mb(
+            version["base_title"],
+            title,
+            audio["duration"],
+            {"recording": evaluation["recording"], "release": evaluation["release"]},
+        )
         version = classify_version(meta["title"])
+        confidence = decision["confidence"]
     final_version_key = make_version_key(meta["artist_display"], version)
     collision = db.active_version_key_exists(final_version_key)
     if collision:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess stopped: version collision")
         quarantine_file(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
-                        details={"version_key": final_version_key, "existing_file": collision["path"], "existing_title": collision["title"]})
+                        details={
+                            "version_key": final_version_key,
+                            "existing_file": collision["path"],
+                            "existing_title": collision["title"],
+                            "metadata_decision": decision,
+                        })
         return
     final_path, beets_result, added = import_via_beets(path, meta)
     if not final_path:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess import failed")
-        details = {"returncode": beets_result.returncode, "stdout": (beets_result.stdout or "")[-1000:], "stderr": (beets_result.stderr or "")[-1000:], "added": [str(item) for item in added]}
+        details = {
+            "returncode": beets_result.returncode,
+            "stdout": (beets_result.stdout or "")[-1000:],
+            "stderr": (beets_result.stderr or "")[-1000:],
+            "added": [str(item) for item in added],
+            "metadata_decision": decision,
+        }
         if path.exists():
             quarantine_file(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details)
         elif added:
@@ -550,7 +583,7 @@ def process_file(path, db):
         db.mark_override_applied(digest, ids["file_id"])
         db.set_review_status(override["review_id"], "resolved", f"imported manually as {relative_library_path}")
     outcome = "imported_manual" if override else "imported"
-    db.add_history(path.relative_to(INBOX).as_posix(), None, digest, outcome, recording_id=ids["recording_id"], file_id=ids["file_id"], note=json.dumps({"library_path": relative_library_path, "mb_recording_id": meta.get("mb_recording_id"), "confidence": confidence}, ensure_ascii=False))
+    db.add_history(path.relative_to(INBOX).as_posix(), None, digest, outcome, recording_id=ids["recording_id"], file_id=ids["file_id"], note=json.dumps({"library_path": relative_library_path, "mb_recording_id": meta.get("mb_recording_id"), "confidence": confidence, "metadata_decision": decision}, ensure_ascii=False))
     log(f"IMPORTED {relative_library_path} as {meta['artist_display']} - {meta['title']} [{version['version_type']}]")
 
 

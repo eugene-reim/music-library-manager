@@ -468,3 +468,35 @@ def evaluate_musicbrainz_candidates(metadata, version, duration, recordings, dec
         },
     }
     return {"decision": decision, "recording": None, "release": None}
+
+
+def manual_override_decision(metadata, version, duration, override_metadata, decided_at=None):
+    decision_at = decided_at or _decided_at_now()
+    input_metadata = dict(metadata)
+    input_metadata["version"] = {
+        "base_title": version.get("base_title"),
+        "version_type": version.get("version_type"),
+        "flags": sorted(version.get("flags") or []),
+    }
+    input_metadata["duration_seconds"] = float(duration)
+    return {
+        "outcome": "matched",
+        "confidence": "manual_review",
+        "decided_at": decision_at,
+        "reason_code": "manual_override",
+        "matched": {
+            "recording_id": None,
+            "release_id": None,
+            "release_group_id": None,
+            "isrc": None,
+            "artist_ids": [],
+        },
+        "evidence": {
+            "input": input_metadata,
+            "override": dict(override_metadata),
+            "comparisons": {},
+            "candidates": [],
+            "candidate_count": 0,
+            "eligible_candidate_count": 0,
+        },
+    }
