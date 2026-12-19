@@ -291,3 +291,82 @@ def record_duplicate_result(db, result, source="import"):
     )
     db.conn.commit()
     return check_id
+
+
+def _incoming_for_existing(row):
+    return {
+        "file_id": row["id"],
+        "recording_id": row["recording_id"],
+        "title": row["title"],
+        "artist": None,
+        "album": None,
+        "base_title": None,
+        "version_type": row["version_type"],
+        "version_flags": _parse_flags(row.get("version_flags")),
+        "version_key": row["version_key"],
+        "duration": row["duration"],
+        "sha256": row["sha256"],
+        "source_path": row["path"],
+    }
+
+
+def recompute_duplicates(db, config=None, checked_at=None):
+    config = config or DuplicateConfig.from_env()
+    checked_at = checked_at or _utc_now()
+    active = db.active_fingerprints()
+    keys = (
+        "id",
+        "path",
+        "version_key",
+        "title",
+        "recording_id",
+        "version_type",
+        "version_flags",
+        "duration",
+        "sha256",
+        "quality_label",
+    )
+    results = []
+    for index, row in enumerate(active):
+        best = None
+        for earlier in active[:index]:
+            comparison = compare_fingerprints(row["array"], earlier["array"], config=config)
+            if comparison and (best is None or comparison["score"] > best["score"]):
+                best = {**comparison, **{key: earlier[key] for key in keys}}
+        if best is None:
+            continue
+        eligible = best["similarity"] >= config.similar_audio_similarity and (
+            _norm_title(row["title"]) == _norm_title(best["title"])
+            or row["version_key"] == best["version_key"]
+            or best["similarity"] >= config.duplicate_similarity
+        )
+        if not eligible:
+            continue
+        same_version = best["version_key"] == row["version_key"]
+        high_similarity = (
+            best["similarity"] >= config.duplicate_similarity
+            and best["coverage"] >= config.duplicate_coverage
+        )
+        if high_similarity and same_version:
+            decision, reason = "duplicate_acoustic", "same_version_duplicate"
+        elif high_similarity:
+            decision, reason = "review_similar_version", "similar_different_version"
+        else:
+            decision, reason = "review_possible_duplicate", "possible_duplicate"
+        result = {
+            "decision": decision,
+            "reason": reason,
+            "checked_at": checked_at,
+            "incoming": _incoming_for_existing(row),
+            "matched_file": _matched_file_details(best),
+            "similarity": best["similarity"],
+            "coverage": best["coverage"],
+            "offset_frames": best["offset_frames"],
+            "overlap_frames": best["overlap_frames"],
+            "score": best["score"],
+            "same_version": same_version,
+            "thresholds": _thresholds(config),
+        }
+        record_duplicate_result(db, result, source="recompute")
+        results.append(result)
+    return results

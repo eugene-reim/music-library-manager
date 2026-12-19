@@ -29,6 +29,7 @@ from duplicate_service import (
     DuplicateConfig,
     evaluate_duplicate,
     exact_duplicate_result,
+    recompute_duplicates,
     record_duplicate_result,
 )
 from metadata_pipeline import (
@@ -699,12 +700,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed-only", action="store_true")
     parser.add_argument("--list-review", action="store_true")
+    parser.add_argument("--recompute-duplicates", action="store_true")
     args = parser.parse_args(argv)
     for directory in (INBOX, LIBRARY, QUARANTINE, DATABASE_DIR, CONFIG_DIR):
         directory.mkdir(parents=True, exist_ok=True)
     db = CatalogDB(DATABASE_DIR / "catalog.sqlite3")
     if args.list_review:
         list_review(db)
+        db.close()
+        return 0
+    if args.recompute_duplicates:
+        results = recompute_duplicates(db)
+        print(json.dumps(results, ensure_ascii=False, indent=2))
         db.close()
         return 0
     lock = (CONFIG_DIR / "catalog-worker.lock").open("w")

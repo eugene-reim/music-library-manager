@@ -8,6 +8,7 @@ from duplicate_service import (
     DuplicateConfig,
     evaluate_duplicate,
     exact_duplicate_result,
+    recompute_duplicates,
     record_duplicate_result,
 )
 from duplicate_store import list_duplicate_checks
@@ -37,7 +38,7 @@ class DuplicatePolicyTests(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.base = np.zeros(800, dtype=np.uint32)
 
-    def seed_file(self, title="Song", fingerprint=None, sha256="existing-sha"):
+    def seed_file(self, title="Song", fingerprint=None, sha256="existing-sha", mb_recording_id=None):
         meta = {
             "title": title,
             "artist_display": "Artist",
@@ -47,7 +48,7 @@ class DuplicatePolicyTests(unittest.TestCase):
             "release_date": "2020",
             "release_type": "Album",
             "compilation": False,
-            "mb_recording_id": None,
+            "mb_recording_id": mb_recording_id,
             "mb_release_id": None,
             "mb_releasegroupid": None,
             "isrc": None,
@@ -56,8 +57,8 @@ class DuplicatePolicyTests(unittest.TestCase):
         }
         version = classify_version(title)
         file_info = {
-            "path": f"Artist/Album/{title}.flac",
-            "source_path": f"Artist/Album/{title}.flac",
+            "path": f"Artist/Album/{title}-{sha256}.flac",
+            "source_path": f"Artist/Album/{title}-{sha256}.flac",
             "sha256": sha256,
             "fingerprint": (fingerprint if fingerprint is not None else self.base).tobytes(),
             "codec": "flac",
@@ -163,6 +164,61 @@ class DuplicatePolicyTests(unittest.TestCase):
         self.assertIsNone(result["coverage"])
         self.assertIsNone(result["offset_frames"])
         self.assertIsNone(exact_duplicate_result(self.db, sha256="missing", incoming=incoming))
+
+    def test_recompute_finds_existing_different_version_duplicates_without_moving_files(self):
+        first = self.seed_file("Song", sha256="sha-one", mb_recording_id="mb-1")
+        second = self.seed_file("Song (Live)", sha256="sha-two", mb_recording_id="mb-2")
+
+        results = recompute_duplicates(
+            self.db,
+            config=DuplicateConfig(),
+            checked_at="2026-01-02T03:04:05+00:00",
+        )
+
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result["decision"], "review_similar_version")
+        self.assertEqual(result["reason"], "similar_different_version")
+        self.assertFalse(result["same_version"])
+        self.assertEqual(result["matched_file"]["file_id"], first["file_id"])
+        self.assertEqual(result["incoming"]["file_id"], second["file_id"])
+        self.assertEqual(result["similarity"], 1.0)
+        self.assertEqual(result["coverage"], 1.0)
+        self.assertEqual(result["offset_frames"], 0)
+        rows = list_duplicate_checks(self.db, source="recompute")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["decision"], "review_similar_version")
+        self.assertEqual(rows[0]["matched_file_id"], first["file_id"])
+        self.assertEqual(rows[0]["incoming_sha256"], "sha-two")
+        self.assertEqual(rows[0]["similarity"], 1.0)
+        self.assertEqual(rows[0]["coverage"], 1.0)
+        self.assertEqual(rows[0]["offset_frames"], 0)
+        statuses = [row["status"] for row in self.db.conn.execute("SELECT status FROM files ORDER BY id")]
+        self.assertEqual(statuses, ["active", "active"])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
+
+    def test_recompute_finds_same_version_existing_duplicates(self):
+        first = self.seed_file("Song", sha256="sha-one", mb_recording_id="mb-1")
+        second = self.seed_file("Song", sha256="sha-two", mb_recording_id="mb-2")
+
+        results = recompute_duplicates(self.db, checked_at="2026-01-02T03:04:05+00:00")
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["decision"], "duplicate_acoustic")
+        self.assertTrue(results[0]["same_version"])
+        self.assertEqual(results[0]["matched_file"]["file_id"], first["file_id"])
+        self.assertEqual(results[0]["incoming"]["file_id"], second["file_id"])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files WHERE status='active'").fetchone()[0], 2)
+
+    def test_recompute_returns_empty_list_for_unique_fingerprints(self):
+        self.seed_file("Song", fingerprint=self.base, sha256="sha-one", mb_recording_id="mb-1")
+        other = np.full(800, 0xAAAAAAAA, dtype=np.uint32)
+        self.seed_file("Other", fingerprint=other, sha256="sha-two", mb_recording_id="mb-2")
+
+        results = recompute_duplicates(self.db, checked_at="2026-01-02T03:04:05+00:00")
+
+        self.assertEqual(results, [])
+        self.assertEqual(list_duplicate_checks(self.db, source="recompute"), [])
 
     def test_record_duplicate_result_persists_full_fields(self):
         existing = self.seed_file("Song")
