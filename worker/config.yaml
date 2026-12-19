@@ -1,0 +1,20 @@
+directory: /music/library
+library: /config/library.db
+
+import:
+  move: yes
+  write: no
+  autotag: no
+  quiet: yes
+  quiet_fallback: asis
+  duplicate_action: keep
+  timid: no
+  resume: no
+  incremental: no
+
+paths:
+  default: $albumartist/$year - $album/$track $title
+  singleton: $artist/$title
+  comp: Compilations/$year - $album/$track $title
+
+plugins: []

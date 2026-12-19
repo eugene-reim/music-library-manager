@@ -1,0 +1,610 @@
+import hashlib
+import json
+import re
+import sqlite3
+import unicodedata
+from datetime import datetime, timezone
+
+import numpy as np
+
+SCHEMA_VERSION = 1
+LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
+VERSION_PATTERNS = [
+    ("slowed", r"\bslowed(?:\s+down)?\b|\bslowed\s*\+\s*reverb\b"),
+    ("sped_up", r"\bsped[- ]?up\b|\bspeed(?:ed)?[- ]?up\b|\bnightcore\b"),
+    ("remix", r"\bremix\b|\brmx\b|\bbootleg\b|\bmashup\b|\bflip\b|\brework\b"),
+    ("acoustic", r"\bacoustic\b|\bunplugged\b"),
+    ("instrumental", r"\binstrumental\b|\bkaraoke\b"),
+    ("live", r"[\(\[]\s*live\b|\blive\s+(?:at|from|in|version|recording|session|concert)\b|\s[-\u2013\u2014]\s*live\b|\bconcert\b"),
+    ("radio_edit", r"\bradio\s+edit\b"),
+    ("extended", r"\bextended(?:\s+mix|\s+version)?\b"),
+    ("remaster", r"\bremaster(?:ed)?\b"),
+    ("cover", r"\bcover\b"),
+    ("bass_boosted", r"\bbass\s+boosted\b"),
+    ("8d", r"\b8d\b"),
+]
+VERSION_PRIORITY = ["slowed", "sped_up", "remix", "acoustic", "instrumental", "live", "radio_edit", "extended", "remaster", "cover", "bass_boosted", "8d", "other"]
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def norm_text(value):
+    text = unicodedata.normalize("NFKC", value or "").casefold().replace("ё", "е")
+    text = text.replace("\u2013", "-").replace("\u2014", "-")
+    return " ".join(re.findall(r"[^\W_]+", text, flags=re.UNICODE))
+
+
+def split_artists(value):
+    if not value:
+        return []
+    parts = re.split(
+        r"\s*(?:,|;|/|\s+&\s+|\s+and\s+|\s+x\s+|\bfeat\.?(?=\s|$)|\bft\.?(?=\s|$)|\bwith\b)\s*",
+        value,
+        flags=re.IGNORECASE,
+    )
+    result = []
+    seen = set()
+    for part in parts:
+        cleaned = " ".join(part.split()).strip(" -_,")
+        key = norm_text(cleaned)
+        if key and key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+    return result
+
+
+def artist_set(value):
+    return {norm_text(name) for name in split_artists(value) if norm_text(name)}
+
+
+def artists_match(input_artist, mb_names):
+    input_tokens = artist_set(input_artist)
+    mb_tokens = {norm_text(name) for name in mb_names if norm_text(name)}
+    if not input_tokens or not mb_tokens:
+        return False
+    return input_tokens.issubset(mb_tokens) or mb_tokens.issubset(input_tokens)
+
+
+def _marker_present(text):
+    lowered = (text or "").casefold()
+    return any(re.search(pattern, lowered, flags=re.IGNORECASE) for _, pattern in VERSION_PATTERNS)
+
+
+def _strip_markers(text):
+    result = text
+    for _ in range(4):
+        updated = re.sub(r"\s*[\(\[\{][^)\]\}]*[\)\]\}]", lambda match: "" if _marker_present(match.group(0)) else match.group(0), result)
+        parts = re.split(r"(\s+-\s+)", updated)
+        while len(parts) >= 3 and _marker_present(parts[-1]):
+            parts = parts[:-2]
+        updated = "".join(parts).strip()
+        if updated == result:
+            break
+        result = updated
+    result = re.sub(r"\s{2,}", " ", result).strip(" -._")
+    return result or text.strip()
+
+
+def classify_version(title):
+    original = (title or "").strip()
+    flags = []
+    for name, pattern in VERSION_PATTERNS:
+        if re.search(pattern, original, flags=re.IGNORECASE):
+            flags.append(name)
+    version_type = "original"
+    for candidate in VERSION_PRIORITY:
+        if candidate in flags:
+            version_type = candidate
+            break
+    return {
+        "base_title": _strip_markers(original),
+        "version_type": version_type,
+        "flags": sorted(set(flags)),
+    }
+
+
+def quality_info(stream):
+    codec = str(stream.get("codec_name") or "").lower()
+    bit_depth = stream.get("bits_per_raw_sample") or stream.get("bits_per_sample")
+    try:
+        bit_depth = int(bit_depth) if bit_depth not in (None, "", "0") else None
+    except (TypeError, ValueError):
+        bit_depth = None
+    bitrate = stream.get("bit_rate")
+    try:
+        bitrate = int(bitrate) if bitrate not in (None, "") else None
+    except (TypeError, ValueError):
+        bitrate = None
+    sample_rate = stream.get("sample_rate")
+    try:
+        sample_rate = int(sample_rate) if sample_rate not in (None, "") else None
+    except (TypeError, ValueError):
+        sample_rate = None
+    lossless = codec in LOSSLESS_CODECS or codec.startswith("pcm_")
+    if lossless and (bit_depth or 0) >= 24:
+        rank, label = 1, "lossless_24"
+    elif lossless:
+        rank, label = 2, "lossless_16_or_unknown"
+    elif bitrate and bitrate >= 300000:
+        rank, label = 3, "lossy_320"
+    else:
+        rank, label = 4, "lossy_lower"
+    return {
+        "codec": codec,
+        "bitrate": bitrate,
+        "sample_rate": sample_rate,
+        "bit_depth": bit_depth,
+        "lossless": lossless,
+        "quality_rank": rank,
+        "quality_label": label,
+    }
+
+
+def fingerprint_from_raw(raw):
+    return np.frombuffer(raw, dtype="<u4")
+
+
+def compare_fingerprints(left, right, max_offset=160, coarse_step=4):
+    if len(left) == 0 or len(right) == 0:
+        return None
+    if min(len(left), len(right)) / max(len(left), len(right)) < 0.64:
+        return None
+    best = None
+    for offset in range(-max_offset, max_offset + 1, coarse_step):
+        start = max(0, -offset)
+        end = min(len(left), len(right) - offset)
+        length = end - start
+        if length < max(100, 0.65 * min(len(left), len(right))):
+            continue
+        similarity = 1.0 - float(np.bitwise_count(left[start:end:5] ^ right[start + offset:end + offset:5]).mean()) / 32.0
+        candidate = (similarity, -abs(offset))
+        if best is None or candidate > best[0]:
+            best = (candidate, offset)
+    if best is None or best[0][0] < 0.72:
+        return None
+    coarse_offset = best[1]
+    final = None
+    for offset in range(coarse_offset - coarse_step, coarse_offset + coarse_step + 1):
+        start = max(0, -offset)
+        end = min(len(left), len(right) - offset)
+        length = end - start
+        if length < max(100, 0.65 * min(len(left), len(right))):
+            continue
+        similarity = 1.0 - float(np.bitwise_count(left[start:end] ^ right[start + offset:end + offset]).mean()) / 32.0
+        coverage = length / max(len(left), len(right))
+        score = similarity - 0.075 * (1.0 - coverage)
+        if final is None or score > final[0]:
+            final = (score, similarity, coverage, offset, length)
+    if final is None:
+        return None
+    return {
+        "score": final[0],
+        "similarity": final[1],
+        "coverage": final[2],
+        "offset_frames": final[3],
+        "overlap_frames": final[4],
+    }
+
+
+def _release_allowed(release):
+    group = release.get("release-group") or {}
+    secondary = [str(value).casefold() for value in group.get("secondary-types") or []]
+    if "compilation" in secondary or "live" in secondary:
+        return False
+    return str(group.get("primary-type") or "").casefold() in {"single", "ep", "album"}
+
+
+def _release_sort_key(release):
+    group = release.get("release-group") or {}
+    primary = str(group.get("primary-type") or "").casefold()
+    secondary = [str(value).casefold() for value in group.get("secondary-types") or []]
+    type_rank = {"single": 0, "ep": 1, "album": 2}.get(primary, 9)
+    soundtrack_rank = 1 if "soundtrack" in secondary else 0
+    date = release.get("date") or "9999"
+    return (soundtrack_rank, type_rank, date)
+
+
+def _strip_title_qualifiers(text):
+    stripped = re.sub(r"\s*[\(\[\{][^)\]\}]*[\)\]\}]", " ", text or "")
+    return " ".join(stripped.split()).strip(" -")
+
+
+def _album_matches(local_album, release_title):
+    left = norm_text(local_album)
+    right = norm_text(release_title)
+    if not left or not right:
+        return False
+    return left == right or right.startswith(left + " ") or left.startswith(right + " ")
+
+
+def select_musicbrainz_candidate(recordings, title, artist, duration, album=None):
+    normalized_title = norm_text(title)
+    normalized_artist = norm_text(artist)
+    matches = []
+    for recording in recordings or []:
+        rec_title = recording.get("title") or ""
+        releases = [release for release in recording.get("releases") or [] if _release_allowed(release) and release.get("id") and release.get("title")]
+        exact_title = norm_text(rec_title) == normalized_title
+        qualifier_title = (
+            not exact_title
+            and norm_text(_strip_title_qualifiers(rec_title)) == norm_text(_strip_title_qualifiers(title))
+        )
+        matching_album_releases = [release for release in releases if _album_matches(album, release.get("title"))]
+        if not (exact_title or (qualifier_title and matching_album_releases)):
+            continue
+        credit_names = []
+        for credit in recording.get("artist-credit") or []:
+            name = credit.get("name") or (credit.get("artist") or {}).get("name")
+            if name:
+                credit_names.append(name)
+        if normalized_artist:
+            if not (artists_match(artist, credit_names) or norm_text(" ".join(credit_names)) == normalized_artist):
+                continue
+        length_ms = recording.get("length")
+        if length_ms:
+            delta = abs(float(length_ms) / 1000.0 - float(duration))
+            if delta > max(3.0, float(duration) * 0.02):
+                continue
+        matches.append((recording, releases, matching_album_releases))
+    unique = {}
+    for recording, releases, matching_album_releases in matches:
+        unique[recording.get("id") or recording.get("title")] = (recording, releases, matching_album_releases)
+    if len(unique) != 1:
+        return None
+    recording, releases, matching_album_releases = next(iter(unique.values()))
+    preferred = matching_album_releases if album else releases
+    release_pool = preferred or releases
+    release = sorted(release_pool, key=_release_sort_key)[0] if release_pool else None
+    return {"recording": recording, "release": release}
+
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artists (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    musicbrainz_id TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(name_key)
+);
+CREATE TABLE IF NOT EXISTS works (
+    id INTEGER PRIMARY KEY,
+    work_key TEXT NOT NULL UNIQUE,
+    canonical_title TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recordings (
+    id INTEGER PRIMARY KEY,
+    work_id INTEGER NOT NULL REFERENCES works(id),
+    title TEXT NOT NULL,
+    base_title TEXT NOT NULL,
+    version_type TEXT NOT NULL,
+    version_flags TEXT NOT NULL DEFAULT '[]',
+    version_key TEXT NOT NULL,
+    musicbrainz_id TEXT,
+    isrc TEXT,
+    duration REAL,
+    confidence TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recordings_work ON recordings(work_id);
+CREATE INDEX IF NOT EXISTS idx_recordings_version ON recordings(version_key);
+CREATE TABLE IF NOT EXISTS recording_artists (
+    recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    artist_id INTEGER NOT NULL REFERENCES artists(id),
+    role TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(recording_id, artist_id, role)
+);
+CREATE TABLE IF NOT EXISTS releases (
+    id INTEGER PRIMARY KEY,
+    musicbrainz_id TEXT,
+    title TEXT NOT NULL,
+    release_type TEXT,
+    release_date TEXT,
+    compilation INTEGER NOT NULL DEFAULT 0,
+    album_artist_id INTEGER REFERENCES artists(id),
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_releases_mbid ON releases(musicbrainz_id);
+CREATE TABLE IF NOT EXISTS release_tracks (
+    release_id INTEGER NOT NULL REFERENCES releases(id) ON DELETE CASCADE,
+    recording_id INTEGER NOT NULL REFERENCES recordings(id),
+    disc_number INTEGER NOT NULL DEFAULT 1,
+    track_number INTEGER,
+    title TEXT NOT NULL,
+    duration REAL,
+    PRIMARY KEY(release_id, disc_number, track_number)
+);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    recording_id INTEGER NOT NULL REFERENCES recordings(id),
+    release_id INTEGER REFERENCES releases(id),
+    path TEXT NOT NULL UNIQUE,
+    source_path TEXT,
+    sha256 TEXT NOT NULL UNIQUE,
+    fingerprint BLOB NOT NULL,
+    fingerprint_algorithm INTEGER NOT NULL DEFAULT 2,
+    codec TEXT NOT NULL,
+    bitrate INTEGER,
+    sample_rate INTEGER,
+    bit_depth INTEGER,
+    duration REAL NOT NULL,
+    quality_rank INTEGER NOT NULL,
+    lossless INTEGER NOT NULL,
+    quality_label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    source_type TEXT,
+    source_url TEXT,
+    imported_at TEXT NOT NULL,
+    replaced_by_file_id INTEGER REFERENCES files(id)
+);
+CREATE INDEX IF NOT EXISTS idx_files_recording ON files(recording_id);
+CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    url TEXT,
+    kind TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quality_upgrades (
+    id INTEGER PRIMARY KEY,
+    recording_id INTEGER NOT NULL REFERENCES recordings(id),
+    current_file_id INTEGER NOT NULL REFERENCES files(id),
+    desired_rank INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    note TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(recording_id, current_file_id)
+);
+CREATE TABLE IF NOT EXISTS review_queue (
+    id INTEGER PRIMARY KEY,
+    inbox_path TEXT,
+    quarantined_path TEXT,
+    sha256 TEXT,
+    title TEXT,
+    artist TEXT,
+    album TEXT,
+    reason TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolution_note TEXT
+);
+CREATE TABLE IF NOT EXISTS import_history (
+    id INTEGER PRIMARY KEY,
+    inbox_path TEXT,
+    quarantined_path TEXT,
+    sha256 TEXT,
+    outcome TEXT NOT NULL,
+    recording_id INTEGER,
+    file_id INTEGER,
+    review_id INTEGER,
+    note TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS manual_overrides (
+    sha256 TEXT PRIMARY KEY,
+    review_id INTEGER,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    applied_at TEXT,
+    applied_file_id INTEGER
+);
+"""
+
+
+class CatalogDB:
+    def __init__(self, path):
+        self.path = str(path)
+        self.conn = sqlite3.connect(self.path, timeout=30)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+    def counts(self):
+        result = {}
+        for table in ("artists", "works", "recordings", "releases", "files", "quality_upgrades", "review_queue", "import_history"):
+            result[table] = self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        return result
+
+    def find_exact_duplicate(self, sha256, status="active"):
+        return self.conn.execute("SELECT * FROM files WHERE sha256=? AND status=?", (sha256, status)).fetchone()
+
+    def active_fingerprints(self):
+        rows = self.conn.execute(
+            """SELECT f.id, f.path, f.fingerprint, f.duration, r.version_key, r.title, r.id AS recording_id
+               FROM files f JOIN recordings r ON r.id=f.recording_id
+               WHERE f.status='active' ORDER BY f.id"""
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["array"] = fingerprint_from_raw(item.pop("fingerprint"))
+            result.append(item)
+        return result
+
+    def _artist_id(self, name, musicbrainz_id=None):
+        key = norm_text(name)
+        row = self.conn.execute("SELECT id FROM artists WHERE name_key=?", (key,)).fetchone()
+        if row:
+            if musicbrainz_id and not self.conn.execute("SELECT musicbrainz_id FROM artists WHERE id=?", (row["id"],)).fetchone()[0]:
+                self.conn.execute("UPDATE artists SET musicbrainz_id=? WHERE id=?", (musicbrainz_id, row["id"]))
+            return row["id"]
+        cursor = self.conn.execute("INSERT INTO artists(name, name_key, musicbrainz_id, created_at) VALUES(?,?,?,?)", (name, key, musicbrainz_id, now_iso()))
+        return cursor.lastrowid
+
+    def active_version_key_exists(self, version_key):
+        return self.conn.execute(
+            "SELECT f.id, f.path, r.title FROM files f JOIN recordings r ON r.id=f.recording_id WHERE f.status='active' AND r.version_key=?",
+            (version_key,),
+        ).fetchone()
+
+    def record_import(self, meta, version, file_info, confidence):
+        work_artist = meta.get("albumartist") or meta.get("artist_display") or ""
+        work_key = f"{norm_text(version['base_title'])}|{norm_text(work_artist)}"
+        flags_json = json.dumps(version["flags"], ensure_ascii=False)
+        version_key = f"{work_key}|{version['version_type']}|{','.join(version['flags'])}"
+        stamp = now_iso()
+        with self.conn:
+            row = self.conn.execute("SELECT id FROM works WHERE work_key=?", (work_key,)).fetchone()
+            if row:
+                work_id = row["id"]
+            else:
+                work_id = self.conn.execute(
+                    "INSERT INTO works(work_key, canonical_title, created_at) VALUES(?,?,?)",
+                    (work_key, version["base_title"], stamp),
+                ).lastrowid
+            recording_id = None
+            candidates = self.conn.execute("SELECT id, musicbrainz_id FROM recordings WHERE version_key=?", (version_key,)).fetchall()
+            for candidate in candidates:
+                if meta.get("mb_recording_id") and candidate["musicbrainz_id"] == meta.get("mb_recording_id"):
+                    recording_id = candidate["id"]
+                    break
+                if not meta.get("mb_recording_id") and not candidate["musicbrainz_id"]:
+                    recording_id = candidate["id"]
+                    break
+            if recording_id is None:
+                recording_id = self.conn.execute(
+                    """INSERT INTO recordings(work_id, title, base_title, version_type, version_flags, version_key,
+                       musicbrainz_id, isrc, duration, confidence, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (work_id, meta["title"], version["base_title"], version["version_type"], flags_json, version_key,
+                     meta.get("mb_recording_id"), meta.get("isrc"), file_info.get("duration"), confidence, stamp),
+                ).lastrowid
+            artists = meta.get("artists") or [{"name": name, "role": "primary", "musicbrainz_id": None} for name in (split_artists(meta.get("artist_display")) or [meta.get("artist_display") or "Unknown Artist"])]
+            for position, artist in enumerate(artists):
+                artist_id = self._artist_id(artist["name"], artist.get("musicbrainz_id"))
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO recording_artists(recording_id, artist_id, role, position) VALUES(?,?,?,?)",
+                    (recording_id, artist_id, artist.get("role") or "primary", position),
+                )
+            release_id = None
+            if meta.get("album") and meta.get("mb_release_id"):
+                row = self.conn.execute("SELECT id FROM releases WHERE musicbrainz_id=?", (meta["mb_release_id"],)).fetchone()
+                if row:
+                    release_id = row["id"]
+                else:
+                    album_artist_name = meta.get("albumartist") or meta.get("artist_display")
+                    album_artist_id = self._artist_id(album_artist_name) if album_artist_name else None
+                    release_id = self.conn.execute(
+                        """INSERT INTO releases(musicbrainz_id, title, release_type, release_date, compilation, album_artist_id, created_at)
+                           VALUES(?,?,?,?,?,?,?)""",
+                        (meta["mb_release_id"], meta["album"], meta.get("release_type"), meta.get("release_date"),
+                         1 if meta.get("compilation") else 0, album_artist_id, stamp),
+                    ).lastrowid
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO release_tracks(release_id, recording_id, disc_number, track_number, title, duration) VALUES(?,?,?,?,?,?)",
+                    (release_id, recording_id, int(meta.get("disc") or 1), int(meta["track"]) if str(meta.get("track") or "").isdigit() else None, meta["title"], file_info.get("duration")),
+                )
+            file_id = self.conn.execute(
+                """INSERT INTO files(recording_id, release_id, path, source_path, sha256, fingerprint, codec, bitrate,
+                   sample_rate, bit_depth, duration, quality_rank, lossless, quality_label, status, source_type, source_url, imported_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?)""",
+                (recording_id, release_id, file_info["path"], file_info.get("source_path"), file_info["sha256"], file_info["fingerprint"],
+                 file_info["codec"], file_info.get("bitrate"), file_info.get("sample_rate"), file_info.get("bit_depth"),
+                 file_info["duration"], file_info["quality_rank"], 1 if file_info.get("lossless") else 0, file_info["quality_label"],
+                 file_info.get("source_type"), file_info.get("source_url"), stamp),
+            ).lastrowid
+            if file_info.get("source_url") or file_info.get("source_type"):
+                self.conn.execute("INSERT INTO sources(file_id, url, kind, created_at) VALUES(?,?,?,?)", (file_id, file_info.get("source_url"), file_info.get("source_type"), stamp))
+            if not file_info.get("lossless"):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO quality_upgrades(recording_id, current_file_id, desired_rank, status, note, created_at) VALUES(?,?,2,'pending',?,?)",
+                    (recording_id, file_id, "lossy file imported; lossless upgrade pending", stamp),
+                )
+        return {"work_id": work_id, "recording_id": recording_id, "release_id": release_id, "file_id": file_id, "version_key": version_key}
+
+    def add_review(self, inbox_path, quarantined_path, sha256, title, artist, album, reason, details):
+        cursor = self.conn.execute(
+            """INSERT INTO review_queue(inbox_path, quarantined_path, sha256, title, artist, album, reason, details_json, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (str(inbox_path), str(quarantined_path), sha256, title, artist, album, reason, json.dumps(details, ensure_ascii=False), now_iso()),
+        )
+        self.conn.commit()
+        return cursor.lastrowid
+
+    def add_history(self, inbox_path, quarantined_path, sha256, outcome, recording_id=None, file_id=None, review_id=None, note=None):
+        self.conn.execute(
+            """INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, recording_id, file_id, review_id, note, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (str(inbox_path) if inbox_path else None, str(quarantined_path) if quarantined_path else None, sha256, outcome,
+             recording_id, file_id, review_id, note, now_iso()),
+        )
+        self.conn.commit()
+
+    def save_override(self, sha256, review_id, metadata):
+        self.conn.execute(
+            """INSERT INTO manual_overrides(sha256, review_id, metadata_json, created_at)
+               VALUES(?,?,?,?)
+               ON CONFLICT(sha256) DO UPDATE SET
+                 review_id=excluded.review_id,
+                 metadata_json=excluded.metadata_json,
+                 created_at=excluded.created_at,
+                 applied_at=NULL,
+                 applied_file_id=NULL""",
+            (sha256, review_id, json.dumps(metadata, ensure_ascii=False), now_iso()),
+        )
+        self.conn.commit()
+
+    def get_override(self, sha256):
+        row = self.conn.execute("SELECT * FROM manual_overrides WHERE sha256=?", (sha256,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["metadata"] = json.loads(item.pop("metadata_json"))
+        return item
+
+    def mark_override_applied(self, sha256, file_id):
+        self.conn.execute(
+            "UPDATE manual_overrides SET applied_at=?, applied_file_id=? WHERE sha256=?",
+            (now_iso(), file_id, sha256),
+        )
+        self.conn.commit()
+
+    def set_review_status(self, review_id, status, note=None):
+        terminal = status in {"resolved", "rejected"}
+        self.conn.execute(
+            """UPDATE review_queue SET status=?, resolution_note=COALESCE(?, resolution_note),
+               resolved_at=CASE WHEN ? THEN COALESCE(resolved_at, ?) ELSE resolved_at END WHERE id=?""",
+            (status, note, 1 if terminal else 0, now_iso(), review_id),
+        )
+        self.conn.commit()
+
+    def get_review(self, review_id):
+        row = self.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+        return dict(row) if row else None
+
+    def pending_reviews(self):
+        return [dict(row) for row in self.conn.execute(
+            "SELECT id, reason, title, artist, album, quarantined_path, created_at FROM review_queue WHERE status='pending' ORDER BY id"
+        ).fetchall()]
+
+    def register_existing_file(self, meta, version, file_info, confidence="seeded_library"):
+        existing = self.conn.execute("SELECT id FROM files WHERE path=?", (file_info["path"],)).fetchone()
+        if existing:
+            return {"file_id": existing["id"], "existing": True}
+        return self.record_import(meta, version, file_info, confidence)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
