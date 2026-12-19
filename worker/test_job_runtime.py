@@ -445,6 +445,72 @@ class JobRuntimeDatabaseTests(unittest.TestCase):
         self.assertNotIn("secret-token", audit["safe_details_json"])
         self.assertEqual(json.loads(audit["safe_details_json"])["note"], "moved from [redacted]")
 
+    def test_fail_job_redacts_paths_after_separators_and_sanitizes_keys_and_error_code(self):
+        self._heartbeat("worker-a")
+        job_id = self._enqueue(path="inbox/separators.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        fail_job(
+            self.db,
+            job_id,
+            "worker-a",
+            "failed:/home/user/secret.flac",
+            "failed:/home/user/secret.flac, /home/user/other.flac; /home/user/third.flac",
+            retryable=False,
+            now=STAMP,
+            audit={
+                "safe_details": {
+                    "files": {
+                        "/home/user/secret.flac": 1,
+                        "moved:/home/user/other.flac": 2,
+                    },
+                    "list": "first:/home/user/a.flac,second:/home/user/b.flac;third:/home/user/c.flac",
+                }
+            },
+        )
+        job = self._job(job_id)
+        self.assertEqual(job["error_code"], "failed:[redacted]")
+        self.assertEqual(
+            job["error_summary"],
+            "failed:[redacted], [redacted]; [redacted]",
+        )
+        self.assertNotIn("/home/user", job["error_code"])
+        self.assertNotIn("/home/user", job["error_summary"])
+        attempt = self._attempts(job_id)[-1]
+        self.assertEqual(attempt["error_code"], "failed:[redacted]")
+        self.assertEqual(attempt["error_summary"], job["error_summary"])
+        event = self._events(job_id)[-1]
+        self.assertNotIn("/home/user", event["details_json"])
+        audit = self._audits(job_id)[-1]
+        self.assertNotIn("/home/user", audit["safe_details_json"])
+        details = json.loads(audit["safe_details_json"])
+        self.assertEqual(details["files"], {"moved:[redacted]": 2})
+        self.assertEqual(
+            details["list"],
+            "first:[redacted],second:[redacted];third:[redacted]",
+        )
+        heartbeat = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertEqual(heartbeat["last_error_code"], "failed:[redacted]")
+        self.assertEqual(heartbeat["last_error_summary"], job["error_summary"])
+
+    def test_fail_job_truncates_sanitized_error_code(self):
+        job_id = self._enqueue(path="inbox/long-code.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        result = fail_job(
+            self.db,
+            job_id,
+            "worker-a",
+            "e" * 250,
+            "Safe summary.",
+            retryable=False,
+            now=STAMP,
+        )
+        self.assertEqual(len(result["error_code"]), 100)
+        job = self._job(job_id)
+        self.assertEqual(job["error_code"], "e" * 100)
+        self.assertEqual(self._attempts(job_id)[-1]["error_code"], "e" * 100)
+
     def test_fail_job_terminal_paths_clear_result_and_truncate_summary(self):
         job_id = self._enqueue(path="inbox/max.flac", size=1, mtime_ns=2)
         self.db.conn.execute("UPDATE jobs SET max_attempts=1 WHERE id=?", (job_id,))
@@ -639,6 +705,246 @@ class JobRuntimeDatabaseTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(worker_a["last_success_job_id"], job_id)
         self.assertEqual(worker_a["last_success_at"], STAMP)
+
+    def test_finish_job_success_sanitizes_result_keys_and_values(self):
+        job_id = self._enqueue(path="inbox/result-keys.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        returned = finish_job_success(
+            self.db,
+            job_id,
+            "worker-a",
+            {
+                "files": {
+                    "/home/user/secret.flac": 1,
+                    "moved:/home/user/other.flac": 2,
+                },
+                "summary": "failed:/home/user/secret.flac",
+            },
+            now=STAMP,
+        )
+        self.db.conn.commit()
+        self.assertEqual(returned["status"], "succeeded")
+        job = self._job(job_id)
+        self.assertNotIn("/home/user", job["result_json"])
+        self.assertEqual(
+            json.loads(job["result_json"]),
+            {
+                "files": {"moved:[redacted]": 2},
+                "summary": "failed:[redacted]",
+            },
+        )
+        self.assertNotIn("/home/user", self._events(job_id)[-1]["details_json"])
+        self.assertNotIn("/home/user", self._audits(job_id)[-1]["safe_details_json"])
+
+    def test_finish_job_success_fences_ownership_and_terminal_state(self):
+        self._heartbeat("worker-a")
+        self._heartbeat("worker-b")
+        job_id = self._enqueue(path="inbox/fence-success.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        wrong_worker = finish_job_success(
+            self.db, job_id, "worker-b", {"outcome": "imported"}, now=_after(1)
+        )
+        self.db.conn.rollback()
+        self.assertEqual(wrong_worker["status"], "rejected")
+        self.assertEqual(wrong_worker["current_status"], "running")
+        self.assertEqual(wrong_worker["error_code"], "job_not_owned")
+        job = self._job(job_id)
+        self.assertEqual((job["status"], job["worker_id"]), ("running", "worker-a"))
+        self.assertIsNone(job["result_json"])
+        self.assertEqual(
+            [event["event"] for event in self._events(job_id)],
+            ["created", "claimed"],
+        )
+        self.assertEqual(self._audits(job_id), [])
+        self.assertEqual(self._attempts(job_id)[-1]["status"], "running")
+        worker_b = self.db.conn.execute(
+            "SELECT last_success_job_id FROM worker_heartbeats WHERE worker_id='worker-b'"
+        ).fetchone()
+        self.assertIsNone(worker_b["last_success_job_id"])
+
+        recover_expired_jobs(self.db, now=_after(60))
+        promote_due_jobs(self.db, now=_after(1000))
+        reclaimed = claim_next_job(
+            self.db, "worker-b", lease_seconds=60, now=_after(1000)
+        )
+        self.assertEqual(reclaimed["id"], job_id)
+        events_before = self._events(job_id)
+        audits_before = self._audits(job_id)
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        stale_worker = finish_job_success(
+            self.db, job_id, "worker-a", {"outcome": "stale"}, now=_after(1001)
+        )
+        self.db.conn.rollback()
+        self.assertEqual(stale_worker["status"], "rejected")
+        self.assertEqual(stale_worker["current_status"], "running")
+        job = self._job(job_id)
+        self.assertEqual((job["status"], job["worker_id"]), ("running", "worker-b"))
+        self.assertEqual(job["attempt_count"], 2)
+        self.assertEqual(self._events(job_id), events_before)
+        self.assertEqual(self._audits(job_id), audits_before)
+
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        finished = finish_job_success(
+            self.db, job_id, "worker-b", {"outcome": "imported"}, now=_after(1002)
+        )
+        self.db.conn.commit()
+        self.assertEqual(finished["status"], "succeeded")
+        result_before = self._job(job_id)["result_json"]
+        events_before = self._events(job_id)
+        audits_before = self._audits(job_id)
+        heartbeat_before = dict(
+            self.db.conn.execute(
+                "SELECT * FROM worker_heartbeats WHERE worker_id='worker-b'"
+            ).fetchone()
+        )
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        repeated = finish_job_success(
+            self.db, job_id, "worker-b", {"outcome": "again"}, now=_after(1003)
+        )
+        self.db.conn.rollback()
+        self.assertEqual(repeated["status"], "rejected")
+        self.assertEqual(repeated["current_status"], "succeeded")
+        self.assertEqual(self._job(job_id)["result_json"], result_before)
+        self.assertEqual(self._events(job_id), events_before)
+        self.assertEqual(self._audits(job_id), audits_before)
+        heartbeat_after = dict(
+            self.db.conn.execute(
+                "SELECT * FROM worker_heartbeats WHERE worker_id='worker-b'"
+            ).fetchone()
+        )
+        self.assertEqual(heartbeat_after, heartbeat_before)
+
+    def test_fail_job_fences_ownership_and_terminal_state(self):
+        self._heartbeat("worker-a")
+        self._heartbeat("worker-b")
+        queued_id = self._enqueue(path="inbox/fence-queued.flac", size=1, mtime_ns=1)
+        queued_result = fail_job(
+            self.db,
+            queued_id,
+            "worker-a",
+            "file_missing",
+            "Queued job is not owned.",
+            retryable=False,
+            now=STAMP,
+        )
+        self.assertEqual(queued_result["status"], "rejected")
+        self.assertEqual(queued_result["current_status"], "queued")
+        self.assertEqual(self._job(queued_id)["status"], "queued")
+        self.assertEqual(
+            [event["event"] for event in self._events(queued_id)], ["created"]
+        )
+        self.assertEqual(self._attempts(queued_id), [])
+        self.db.conn.execute(
+            "UPDATE jobs SET status='cancelled' WHERE id=?", (queued_id,)
+        )
+        self.db.conn.commit()
+
+        job_id = self._enqueue(path="inbox/fence-fail.flac", size=2, mtime_ns=2)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        events_before = self._events(job_id)
+        wrong_worker = fail_job(
+            self.db,
+            job_id,
+            "worker-b",
+            "upstream_unavailable",
+            "Another worker owns this job.",
+            retryable=True,
+            now=STAMP,
+        )
+        self.assertEqual(wrong_worker["status"], "rejected")
+        self.assertEqual(wrong_worker["current_status"], "running")
+        job = self._job(job_id)
+        self.assertEqual((job["status"], job["worker_id"]), ("running", "worker-a"))
+        self.assertEqual(self._events(job_id), events_before)
+        self.assertEqual(self._audits(job_id), [])
+        self.assertEqual(self._attempts(job_id)[-1]["status"], "running")
+        worker_b = self.db.conn.execute(
+            "SELECT last_error_code FROM worker_heartbeats WHERE worker_id='worker-b'"
+        ).fetchone()
+        self.assertIsNone(worker_b["last_error_code"])
+
+        recover_expired_jobs(self.db, now=_after(60))
+        promote_due_jobs(self.db, now=_after(1000))
+        claim_next_job(self.db, "worker-b", lease_seconds=60, now=_after(1000))
+        events_before = self._events(job_id)
+        audits_before = self._audits(job_id)
+        attempts_before = self._attempts(job_id)
+        callbacks = []
+        stale = fail_job(
+            self.db,
+            job_id,
+            "worker-a",
+            "file_missing",
+            "Stale worker failure.",
+            retryable=False,
+            now=_after(1001),
+            terminal_callback=lambda: callbacks.append(True),
+        )
+        self.assertEqual(stale["status"], "rejected")
+        self.assertEqual(stale["current_status"], "running")
+        self.assertEqual(callbacks, [])
+        job = self._job(job_id)
+        self.assertEqual((job["status"], job["worker_id"]), ("running", "worker-b"))
+        self.assertEqual(job["attempt_count"], 2)
+        self.assertEqual(self._events(job_id), events_before)
+        self.assertEqual(self._audits(job_id), audits_before)
+        self.assertEqual(self._attempts(job_id), attempts_before)
+        worker_a = self.db.conn.execute(
+            "SELECT last_error_code FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertIsNone(worker_a["last_error_code"])
+
+        failed = fail_job(
+            self.db,
+            job_id,
+            "worker-b",
+            "file_missing",
+            "Source file is missing.",
+            retryable=False,
+            now=_after(1002),
+        )
+        self.assertEqual(failed["status"], "failed_terminal")
+        events_before = self._events(job_id)
+        audits_before = self._audits(job_id)
+        repeated_callbacks = []
+        repeated = fail_job(
+            self.db,
+            job_id,
+            "worker-b",
+            "upstream_unavailable",
+            "Repeated terminal failure.",
+            retryable=True,
+            now=_after(1003),
+            terminal_callback=lambda: repeated_callbacks.append(True),
+        )
+        self.assertEqual(repeated["status"], "rejected")
+        self.assertEqual(repeated["current_status"], "failed_terminal")
+        self.assertEqual(repeated_callbacks, [])
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_terminal")
+        self.assertEqual(job["error_code"], "file_missing")
+        self.assertIsNone(job["next_run_at"])
+        self.assertEqual(self._events(job_id), events_before)
+        self.assertEqual(self._audits(job_id), audits_before)
+        worker_b = self.db.conn.execute(
+            "SELECT last_error_code FROM worker_heartbeats WHERE worker_id='worker-b'"
+        ).fetchone()
+        self.assertEqual(worker_b["last_error_code"], "file_missing")
+
+        missing = fail_job(
+            self.db,
+            "job_missing",
+            "worker-a",
+            "file_missing",
+            "Missing job.",
+            retryable=False,
+            now=STAMP,
+        )
+        self.assertEqual(missing["status"], "rejected")
+        self.assertIsNone(missing["current_status"])
 
     def test_recover_expired_jobs_handles_leases_startup_exhaustion_and_move_intent(self):
         retry_id = self._enqueue(path="inbox/retry.flac", size=1, mtime_ns=1)

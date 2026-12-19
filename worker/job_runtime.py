@@ -16,6 +16,7 @@ ACTIVE_JOB_STATUSES = ("queued", "running", "failed_retryable")
 DEFAULT_LEASE_SECONDS = 900
 MAX_RETRY_AFTER_SECONDS = 86400
 MAX_SUMMARY_LENGTH = 500
+MAX_ERROR_CODE_LENGTH = 100
 
 _FORBIDDEN_DETAIL_KEYS = {
     "payload",
@@ -40,7 +41,7 @@ _FORBIDDEN_DETAIL_KEYS = {
 }
 _ABSOLUTE_PATH_PATTERN = re.compile(r"^(?:/|[A-Za-z]:[\\/]|\\\\)")
 _ABSOLUTE_PATH_IN_TEXT = re.compile(
-    r"(?:^|(?<=[\s(\[{'\"=]))(?:/[^\s\"',;)\]}]+|[A-Za-z]:[\\/][^\s\"',;)\]}]+)"
+    r"(?:^|(?<=[\s(\[{'\"=,:;]))(?:/[^\s\"',;)\]}]+|[A-Za-z]:[\\/][^\s\"',;)\]}]+)"
 )
 _BEARER_TOKEN_IN_TEXT = re.compile(r"(?i)\bBearer\s+[^\s,;]+")
 
@@ -221,6 +222,11 @@ def _safe_summary(value):
     return _redact_text(value)[:MAX_SUMMARY_LENGTH]
 
 
+def _safe_error_code(value):
+    code = _redact_text(str(value or "job_failed").strip())[:MAX_ERROR_CODE_LENGTH]
+    return code or "job_failed"
+
+
 def _is_unsafe_string(value):
     if _ABSOLUTE_PATH_PATTERN.match(value):
         return True
@@ -247,6 +253,9 @@ def _safe_value(value, depth=0):
             key_text = str(key)
             if key_text.casefold() in _FORBIDDEN_DETAIL_KEYS:
                 continue
+            if _is_unsafe_string(key_text):
+                continue
+            key_text = _redact_text(key_text)[:MAX_SUMMARY_LENGTH]
             safe_item = _safe_value(item, depth + 1)
             if safe_item is not _SKIP:
                 result[key_text] = safe_item
@@ -580,17 +589,35 @@ def finish_job_success(
     audit: dict | None = None,
     update_last_success: bool = True,
 ) -> dict:
+    """Mark a running job owned by worker_id as succeeded.
+
+    Does not begin or commit; the caller owns the transaction. Raises ValueError
+    when job_id does not exist. If the job is not running with a matching
+    worker_id (terminal, recovered, or claimed by another worker), makes no
+    mutation and returns {"job_id", "status": "rejected", "current_status",
+    "error_code": "job_not_owned", "result": {}}.
+    """
     stamp = now or now_iso()
     row = db.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     if row is None:
         raise ValueError(f"job not found: {job_id}")
     job = dict(row)
     result_payload = _safe_details(result)
-    db.conn.execute(
+    cursor = db.conn.execute(
         "UPDATE jobs SET status='succeeded', result_json=?, finished_at=?, updated_at=?, "
-        "lease_until=NULL, next_run_at=NULL, error_code=NULL, error_summary=NULL WHERE id=?",
-        (json.dumps(result_payload, ensure_ascii=False), stamp, stamp, job_id),
+        "lease_until=NULL, next_run_at=NULL, error_code=NULL, error_summary=NULL "
+        "WHERE id=? AND status='running' AND worker_id=?",
+        (json.dumps(result_payload, ensure_ascii=False), stamp, stamp, job_id, worker_id),
     )
+    if cursor.rowcount != 1:
+        current = db.conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return {
+            "job_id": job_id,
+            "status": "rejected",
+            "current_status": current["status"] if current is not None else None,
+            "error_code": "job_not_owned",
+            "result": {},
+        }
     attempt = db.conn.execute(
         "SELECT id FROM job_attempts WHERE job_id=? AND status='running' ORDER BY id DESC LIMIT 1",
         (job_id,),
@@ -652,17 +679,27 @@ def fail_job(
     terminal_callback: Callable | None = None,
     clear_result: bool = False,
 ) -> dict:
+    """Record a retryable or terminal failure for a running job owned by worker_id.
+
+    Owns its BEGIN IMMEDIATE transaction. If the job is missing, not running, or
+    owned by another worker, rolls back without mutating anything and returns
+    {"job_id", "status": "rejected", "current_status", "error_code",
+    "error_summary"}. A terminal_callback is only invoked for an applied
+    terminal failure.
+    """
     stamp = now or now_iso()
-    code = str(error_code or "job_failed")
+    code = _safe_error_code(error_code)
     summary = _safe_summary(error_summary)
     _begin_immediate(db)
     try:
         row = db.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if row is None or row["status"] not in ("running", "queued"):
+        if row is None or row["status"] != "running" or row["worker_id"] != worker_id:
+            current_status = row["status"] if row is not None else None
             db.conn.rollback()
             return {
                 "job_id": job_id,
-                "status": "failed_terminal",
+                "status": "rejected",
+                "current_status": current_status,
                 "error_code": code,
                 "error_summary": summary,
             }
@@ -679,11 +716,11 @@ def fail_job(
             )
             next_run_at = _add_seconds(stamp, delay)
             status = "failed_retryable"
-            db.conn.execute(
+            cursor = db.conn.execute(
                 "UPDATE jobs SET status=?, error_code=?, error_summary=?, next_run_at=?, "
                 "finished_at=NULL, lease_until=NULL, updated_at=? "
-                f"{result_fragment} WHERE id=?",
-                (status, code, summary, next_run_at, stamp, job_id),
+                f"{result_fragment} WHERE id=? AND status='running' AND worker_id=?",
+                (status, code, summary, next_run_at, stamp, job_id, worker_id),
             )
             attempt_status = "failed_retryable"
             event_name = "retry_scheduled"
@@ -698,11 +735,11 @@ def fail_job(
         else:
             next_run_at = None
             status = "failed_terminal"
-            db.conn.execute(
+            cursor = db.conn.execute(
                 "UPDATE jobs SET status=?, error_code=?, error_summary=?, next_run_at=NULL, "
                 "finished_at=?, lease_until=NULL, updated_at=? "
-                f"{result_fragment} WHERE id=?",
-                (status, code, summary, stamp, stamp, job_id),
+                f"{result_fragment} WHERE id=? AND status='running' AND worker_id=?",
+                (status, code, summary, stamp, stamp, job_id, worker_id),
             )
             attempt_status = "failed_terminal"
             event_name = "failed"
@@ -711,6 +748,17 @@ def fail_job(
                 "error_summary": summary,
                 "attempt_count": attempt_count,
                 "max_attempts": max_attempts,
+            }
+        if cursor.rowcount != 1:
+            current = db.conn.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            current_status = current["status"] if current is not None else None
+            db.conn.rollback()
+            return {
+                "job_id": job_id,
+                "status": "rejected",
+                "current_status": current_status,
+                "error_code": code,
+                "error_summary": summary,
             }
         attempt = db.conn.execute(
             "SELECT id FROM job_attempts WHERE job_id=? AND status='running' ORDER BY id DESC LIMIT 1",
