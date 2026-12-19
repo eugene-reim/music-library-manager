@@ -714,6 +714,7 @@ class CatalogDB:
         flags_json = json.dumps(version["flags"], ensure_ascii=False)
         version_key = make_version_key(meta, version)
         stamp = now_iso()
+        upgrade_id = None
         with self.conn:
             row = self.conn.execute("SELECT id FROM works WHERE work_key=?", (work_key,)).fetchone()
             if row:
@@ -776,11 +777,24 @@ class CatalogDB:
             if file_info.get("source_url") or file_info.get("source_type"):
                 self.conn.execute("INSERT INTO sources(file_id, url, kind, created_at) VALUES(?,?,?,?)", (file_id, file_info.get("source_url"), file_info.get("source_type"), stamp))
             if not file_info.get("lossless"):
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO quality_upgrades(recording_id, current_file_id, desired_rank, status, note, created_at) VALUES(?,?,2,'pending',?,?)",
-                    (recording_id, file_id, "lossy file imported; lossless upgrade pending", stamp),
+                from quality_service import ensure_lossy_candidate
+
+                upgrade_id = ensure_lossy_candidate(
+                    self,
+                    file_id,
+                    source_url=file_info.get("source_url"),
+                    source_type=file_info.get("source_type"),
+                    note="lossy file imported; lossless upgrade pending",
+                    commit=False,
                 )
-        return {"work_id": work_id, "recording_id": recording_id, "release_id": release_id, "file_id": file_id, "version_key": version_key}
+        return {
+            "work_id": work_id,
+            "recording_id": recording_id,
+            "release_id": release_id,
+            "file_id": file_id,
+            "version_key": version_key,
+            "quality_upgrade_id": upgrade_id,
+        }
 
     def add_review(self, inbox_path, quarantined_path, sha256, title, artist, album, reason, details):
         cursor = self.conn.execute(

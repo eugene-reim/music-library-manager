@@ -38,6 +38,7 @@ from metadata_pipeline import (
     manual_override_decision,
     validate_audio,
 )
+from quality_service import scan_quality_upgrades
 
 INBOX = Path(os.environ.get("MUSIC_INBOX", "/music/inbox"))
 LIBRARY = Path(os.environ.get("MUSIC_LIBRARY", "/music/library"))
@@ -701,6 +702,7 @@ def main(argv=None):
     parser.add_argument("--seed-only", action="store_true")
     parser.add_argument("--list-review", action="store_true")
     parser.add_argument("--recompute-duplicates", action="store_true")
+    parser.add_argument("--scan-quality", action="store_true")
     args = parser.parse_args(argv)
     try:
         duplicate_config = DuplicateConfig.from_env()
@@ -727,6 +729,22 @@ def main(argv=None):
         finally:
             lock.close()
         print(json.dumps(results, ensure_ascii=False, indent=2))
+        db.close()
+        return 0
+    if args.scan_quality:
+        lock = (CONFIG_DIR / "catalog-worker.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another catalog worker is already running")
+            db.close()
+            return 1
+        try:
+            result = scan_quality_upgrades(db, commit=False)
+            db.conn.commit()
+        finally:
+            lock.close()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         db.close()
         return 0
     lock = (CONFIG_DIR / "catalog-worker.lock").open("w")

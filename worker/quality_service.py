@@ -1,4 +1,6 @@
-from catalog_core import LOSSLESS_CODECS
+import json
+
+from catalog_core import LOSSLESS_CODECS, now_iso
 
 QUALITY_RANK_TITLES = {
     1: "24-bit Lossless",
@@ -97,3 +99,163 @@ def quality_passport(row):
         "imported_at": _value(row, "imported_at"),
         "revision": _value(row, "revision", 1),
     }
+
+
+def _file_row(db, file_id):
+    row = db.conn.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+    if row is None:
+        raise QualityError(f"file not found: {file_id}")
+    return dict(row)
+
+
+def _ensure_lossy_candidate(db, file_id, source_url=None, source_type=None, note=None, commit=True):
+    row = _file_row(db, file_id)
+    validate_quality_fields(row)
+    if row["lossless"]:
+        return {"upgrade_id": None, "created": False, "linked_sources": 0}
+    existing = db.conn.execute(
+        "SELECT id FROM quality_upgrades WHERE recording_id=? AND current_file_id=?",
+        (row["recording_id"], file_id),
+    ).fetchone()
+    created = False
+    if existing is None:
+        cursor = db.conn.execute(
+            "INSERT INTO quality_upgrades(recording_id, current_file_id, desired_rank, status, note, created_at) "
+            "VALUES(?,?,2,'pending',?,?)",
+            (
+                row["recording_id"],
+                file_id,
+                note or "lossy file imported; lossless upgrade pending",
+                now_iso(),
+            ),
+        )
+        upgrade_id = cursor.lastrowid
+        created = True
+    else:
+        upgrade_id = existing[0]
+    linked = 0
+    cursor = db.conn.execute(
+        "UPDATE sources SET quality_upgrade_id=? WHERE file_id=? AND quality_upgrade_id IS NULL",
+        (upgrade_id, file_id),
+    )
+    linked += max(cursor.rowcount, 0)
+    source_url = source_url if source_url is not None else row.get("source_url")
+    source_type = source_type if source_type is not None else row.get("source_type")
+    if source_url or source_type:
+        already_linked = db.conn.execute(
+            "SELECT 1 FROM sources WHERE quality_upgrade_id=? LIMIT 1",
+            (upgrade_id,),
+        ).fetchone()
+        if already_linked is None:
+            db.conn.execute(
+                "INSERT INTO sources(file_id, quality_upgrade_id, url, kind, notes, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (file_id, upgrade_id, source_url, source_type, None, now_iso()),
+            )
+            linked += 1
+    if commit:
+        db.conn.commit()
+    return {"upgrade_id": upgrade_id, "created": created, "linked_sources": linked}
+
+
+def ensure_lossy_candidate(db, file_id, source_url=None, source_type=None, note=None, commit=True):
+    return _ensure_lossy_candidate(
+        db,
+        file_id,
+        source_url=source_url,
+        source_type=source_type,
+        note=note,
+        commit=commit,
+    )["upgrade_id"]
+
+
+def scan_quality_upgrades(db, commit=True):
+    created = 0
+    existing = 0
+    linked_sources = 0
+    candidates = []
+    rows = db.conn.execute("SELECT * FROM files WHERE status='active' ORDER BY id").fetchall()
+    for raw in rows:
+        row = dict(raw)
+        validate_quality_fields(row)
+        if row["lossless"]:
+            continue
+        details = _ensure_lossy_candidate(db, row["id"], commit=False)
+        if details["created"]:
+            created += 1
+        else:
+            existing += 1
+        linked_sources += details["linked_sources"]
+        candidates.append(details["upgrade_id"])
+    if commit:
+        db.conn.commit()
+    return {
+        "created": created,
+        "existing": existing,
+        "linked_sources": linked_sources,
+        "candidates": candidates,
+    }
+
+
+def list_quality_upgrades(db, status=None):
+    clauses = []
+    params = {}
+    if status is not None:
+        clauses.append("qu.status = :status")
+        params["status"] = status
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = db.conn.execute(
+        "SELECT qu.*, r.title, r.base_title, r.version_type, r.version_flags, r.version_key "
+        "FROM quality_upgrades qu JOIN recordings r ON r.id=qu.recording_id"
+        f"{where} ORDER BY qu.id",
+        params,
+    ).fetchall()
+    results = []
+    for raw in rows:
+        item = dict(raw)
+        file_row = _file_row(db, item["current_file_id"])
+        passport = quality_passport(file_row)
+        linked_sources = [
+            {"id": source["id"], "url": source["url"], "kind": source["kind"]}
+            for source in db.conn.execute(
+                "SELECT id, url, kind FROM sources WHERE quality_upgrade_id=? ORDER BY id",
+                (item["id"],),
+            ).fetchall()
+        ]
+        file_sources = [
+            {"id": source["id"], "url": source["url"], "kind": source["kind"]}
+            for source in db.conn.execute(
+                "SELECT id, url, kind FROM sources WHERE file_id=? AND quality_upgrade_id IS NULL ORDER BY id",
+                (item["current_file_id"],),
+            ).fetchall()
+        ]
+        sources = linked_sources or file_sources
+        source = sources[0] if sources else {}
+        flags = item.get("version_flags")
+        try:
+            flags = json.loads(flags or "[]")
+        except (TypeError, ValueError):
+            flags = []
+        results.append({
+            "upgrade_id": item["id"],
+            "recording_id": item["recording_id"],
+            "current_file_id": item["current_file_id"],
+            "candidate_file_id": item.get("candidate_file_id"),
+            "desired_rank": item["desired_rank"],
+            "status": item["status"],
+            "note": item.get("note"),
+            "revision": item.get("revision", 1),
+            "created_at": item["created_at"],
+            "title": item["title"],
+            "base_title": item["base_title"],
+            "version_type": item["version_type"],
+            "version_flags": flags,
+            "version_key": item["version_key"],
+            "quality_rank": passport["quality_rank"],
+            "codec": passport["codec"],
+            "source_url": source.get("url") if source else file_row.get("source_url"),
+            "source_type": source.get("kind") if source else file_row.get("source_type"),
+            "sources": sources,
+            "passport": passport,
+        })
+    return results
