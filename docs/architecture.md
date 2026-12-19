@@ -107,7 +107,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 - `inbox`: ingress zone for users, import scripts and permitted downloads. Producers write a hidden temporary file and rename it atomically. Worker claims stabilized files and moves them to `library` or `quarantine`.
 - `library`: the only active library. Worker is the only writer. Navidrome and Music Assistant read the volume read-only.
-- `quarantine`: files under review or with errors, plus `.reason.json`; also holds validated `pending-replacement/` candidates and retained `replaced/` copies. Writer is the only worker. An `approve`/`requeue` decision returns the file to `inbox`; `reject` does not delete the file.
+- `quarantine`: files under review or with errors, plus `.reason.json`; also holds validated `pending-replacement/` candidates and retained `replaced/` copies. Worker is the only writer. An `approve`/`requeue` decision returns the file to `inbox`; `reject` does not delete the file.
 - `database`: SQLite and WAL/SHM companion files; backups stay outside git.
 - Writing to the same volume from both the old `music-catalog` and the new worker at the same time is forbidden. Ownership transfer happens only through a separate plan with backup and verification.
 
@@ -147,8 +147,8 @@ The repository also contains foundation pieces already merged on `main`: the sta
 - Quality priority: 24-bit Lossless, 16-bit Lossless, MP3 320 kbps, other available Lossy.
 - Lossy files become upgrade candidates through `quality.scan` or during import.
 - A candidate stores a permitted source link when known. Automatic Lossy to Lossless transcoding is forbidden.
-- When a validated better same-version file arrives while an active copy exists, `ingest.process` stages it as `pending_replacement` under `quarantine/pending-replacement/...` and links it to the candidate. It never replaces the active file automatically.
-- Explicit `quality.apply` moves the candidate into `library`, marks the old file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or deletes it only with explicit confirmation. Retained replaced copies require explicit `file.purge_replaced` confirmation before physical deletion.
+- When a validated better same-version file arrives while an active copy exists, `ingest.process` stages it as `pending_replacement` under `quarantine/pending-replacement/...` and links it to the candidate. It never replaces the active file automatically; at most one active candidate is allowed per upgrade, recording and version, and a distinct second incoming file is quarantined as `replacement_candidate_exists` instead of overwriting the candidate link.
+- Explicit `quality.apply` moves the candidate into `library`, marks the old file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or, with explicit delete confirmation, deletes it after the new active file is verified and marks the old file `purged`. Retained replaced copies or staged candidates require explicit `file.purge` confirmation before physical deletion.
 
 ### Yandex Music synchronization
 

@@ -46,7 +46,7 @@ These entities are not part of the music domain, but live in the same SQLite dat
 - An exact acoustic duplicate of the same version creates no second physical copy.
 - Manual confirmation preserves selected metadata and the decision reason.
 - Quality upgrades preserve `recording`, history and source links.
-- Replacing a file moves the old file to `replaced` status with a `replaced_by_file_id` link; deleting the old physical copy requires separate user confirmation.
+- Replacing a file moves the old file to `replaced` status with a `replaced_by_file_id` link; direct physical deletion is allowed only with explicit confirmation and transitions the old file to `purged` while preserving history and metadata.
 
 ## States of Core Entities
 
@@ -63,10 +63,18 @@ Review transitions happen only through worker execution of a `review.apply` job 
 ### File
 
 - `active`: the single active physical copy of the recording.
-- `pending_replacement`: validated better file of the same recording/version held in `quarantine/pending-replacement/...` and linked to a quality candidate as `candidate_file_id`; it is not visible in `library` and never becomes active automatically.
-- `replaced`: former active file replaced by a better version, preserved with `replaced_by_file_id`; when deletion was not explicitly confirmed, its retained physical copy lives under `quarantine/replaced/...`.
+- `pending_replacement`: validated better file of the same recording/version held in `quarantine/pending-replacement/...` and linked to a quality candidate as `candidate_file_id`; it is not visible in `library` and never becomes active automatically. At most one active `pending_replacement` candidate may exist per quality upgrade, recording and version.
+- `replaced`: former active file replaced by a better version, preserved with `replaced_by_file_id`; when deletion was not explicitly confirmed, its retained physical copy lives under `quarantine/replaced/...` and may later be purged only with explicit confirmation.
 - `missing`: file absent from the volume, `library.reconcile` required.
-- `purged`: retained `replaced` physical copy was explicitly deleted after confirmation; metadata, history and audit are preserved.
+- `purged`: former active or retained `replaced` physical copy was explicitly deleted after confirmation, either by `quality.apply` with `delete_old_copy` and confirmation or by `file.purge`; metadata, history and audit are preserved.
+
+File state transitions:
+
+- `pending_replacement` -> `active` through explicit `quality.apply`.
+- `pending_replacement` -> `purged` through explicit `file.purge` discard confirmation; candidate link clears and upgrade returns to `pending`.
+- `active` -> `replaced` through `quality.apply` default retention; old copy moves to `quarantine/replaced/...`.
+- `active` -> `purged` through `quality.apply` with explicit `delete_old_copy` and confirmation after new active file is verified.
+- `replaced` -> `purged` through explicit `file.purge` confirmation.
 
 Automatic deletion of unique versions, the old collection or a Lossy file during quality upgrade is forbidden.
 
@@ -114,7 +122,7 @@ Priority:
 
 Each file stores codec, bitrate, sample rate, bit depth, duration, SHA256, Chromaprint, source and upgrade status. Transcoding Lossy to Lossless and inflating parameters are forbidden. An upgrade candidate stores a permitted source link when known.
 
-When a validated better file of the same recording/version arrives through `ingest.process`, worker never replaces the active file automatically. It stages the file as `pending_replacement` in `quarantine/pending-replacement/...`, links it to the quality candidate as `candidate_file_id` (candidate status `candidate_ready`) and waits for an explicit `quality.apply` command. `quality.apply` moves the candidate into `library`, marks the old active file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or deletes it only when the request explicitly confirms deletion. Retained replaced copies can later be removed only through `file.purge_replaced` after explicit confirmation, preserving metadata and audit.
+When a validated better file of the same recording/version arrives through `ingest.process`, worker never replaces the active file automatically. It stages the file as `pending_replacement` in `quarantine/pending-replacement/...`, links it to the quality candidate as `candidate_file_id` (candidate status `candidate_ready`) and waits for an explicit `quality.apply` command. At most one active candidate is allowed per quality upgrade, recording and version; a distinct second incoming candidate is quarantined as `replacement_candidate_exists` instead of overwriting `candidate_file_id`. `quality.apply` moves the candidate into `library`, marks the old active file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or, when deletion is explicitly confirmed, deletes it after the new active file is verified and transitions the old file to `purged`. Retained replaced copies or staged candidates can be removed only through `file.purge` after explicit confirmation, preserving metadata and audit.
 
 ## Synchronization
 

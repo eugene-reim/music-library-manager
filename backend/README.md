@@ -27,11 +27,11 @@ The database parent directory is created automatically. Tokens and other secrets
 
 ## Database migrations
 
-Run Alembic from the repository root:
+Run Alembic from the repository root, setting a host database path when outside the container:
 
 ```sh
-alembic upgrade head
-alembic downgrade -1
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic upgrade head
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic downgrade -1
 ```
 
 `alembic.ini` uses the `backend/migrations` directory and leaves `sqlalchemy.url` empty by default. Target selection precedence is:
