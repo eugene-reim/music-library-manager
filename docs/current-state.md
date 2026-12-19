@@ -21,6 +21,7 @@
 - Metadata validation and MusicBrainz enrichment: extracted into `worker/metadata_pipeline.py` with conservative tag/album/duration/version comparison, stored JSON confidence decisions with timestamp/identifiers/evidence and tested review/import integration in `worker/watch_inbox.py`.
 - Version classification and protected variants: context-aware English/Russian classifier, canonical base-title/primary-artist/type/flags version key shared by catalog and worker, and `review_similar_version`/`review_version_collision` details with both existing and incoming candidates while active files stay untouched.
 - Duplicate detection service: configurable Chromaprint thresholds and offset search, exact/acoustic/similar-version policies, persistent `duplicate_checks` results via Alembic revision `0003_duplicate_checks`, and `--recompute-duplicates` for existing active records.
+- Quality passport and upgrade queue: validated ranks for 24-bit/16-bit Lossless and 320/lower Lossy, Lossy import candidates with linked sources, idempotent `--scan-quality`, explicit replacement preserving recording/version/history with `import_history` audit, and no transcoding or metadata inflation paths.
 
 ## Where runtime data lives
 
@@ -47,4 +48,4 @@ The repository contains only source code, tests and documentation. At repository
 
 ## Immediate goal
 
-Continue the product foundation: approve and apply the prepared runtime services and catalog schema migrations to the existing `media` Compose project after a verified backup, then continue with the quality passport and Lossless upgrade queue (#11).
+Continue the product foundation: approve and apply the prepared runtime services and catalog schema migrations to the existing `media` Compose project after a verified backup, then continue with the import review workflow API (#12).
