@@ -288,9 +288,9 @@ def _parse_retry_after(
         return None
     try:
         delay = float(value)
-        if not math.isfinite(delay):
+        if not math.isfinite(delay) or delay <= 0:
             return None
-        return min(MAX_RETRY_AFTER, max(0.0, delay))
+        return min(MAX_RETRY_AFTER, delay)
     except (TypeError, ValueError):
         pass
     try:
@@ -303,7 +303,9 @@ def _parse_retry_after(
         parsed = parsed.replace(tzinfo=timezone.utc)
     current = (time.time if now is None else now)()
     delay = parsed.timestamp() - float(current)
-    return min(MAX_RETRY_AFTER, max(0.0, delay))
+    if delay <= 0:
+        return None
+    return min(MAX_RETRY_AFTER, delay)
 
 
 class YandexOAuthClient:
@@ -652,11 +654,16 @@ class YandexMusicClient:
             if not isinstance(result, list):
                 raise YandexProtocolError("invalid tracks response")
             for item in result:
-                if not isinstance(item, dict) or item.get("id") is None:
+                if not isinstance(item, dict):
                     if lenient:
                         continue
                     raise YandexProtocolError("invalid track item")
-                full_tracks[str(item["id"])] = item
+                numeric_id = _response_positive_id(item.get("id"))
+                if numeric_id is None:
+                    if lenient:
+                        continue
+                    raise YandexProtocolError("invalid track item")
+                full_tracks[numeric_id] = item
         return full_tracks
 
     def get_tracks(self, track_ids: Sequence[str]) -> List["Track"]:
@@ -729,7 +736,7 @@ class YandexMusicClient:
                 missing_keys.append(key)
         enriched: Dict[str, Track] = {}
         if missing_keys:
-            enriched = {track.track_id: track for track in self.get_tracks(missing_keys)}
+            enriched = dict(zip(missing_keys, self.get_tracks(missing_keys)))
         return [track if track is not None else enriched.get(key, _normalize_track(None, key)) for key, track in ordered]
 
     def get_albums(self, album_ids: Sequence[str]) -> List["Album"]:
@@ -743,9 +750,12 @@ class YandexMusicClient:
                 raise YandexProtocolError("invalid albums response")
             by_id: Dict[str, Dict[str, Any]] = {}
             for item in result:
-                if not isinstance(item, dict) or item.get("id") is None:
+                if not isinstance(item, dict):
                     raise YandexProtocolError("invalid album item")
-                by_id[str(item["id"])] = item
+                album_key = _response_positive_id(item.get("id"))
+                if album_key is None:
+                    raise YandexProtocolError("invalid album item")
+                by_id[album_key] = item
             for album_id in chunk:
                 raw = by_id.get(album_id)
                 if raw is None:
@@ -911,7 +921,20 @@ def _positive_int(value: Any) -> Optional[int]:
     return number if number > 0 else None
 
 
-_TRACK_ID_PATTERN = re.compile(r"^\d+(?::[^\s:]+)?$")
+def _positive_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit() and int(value) > 0
+
+
+def _response_positive_id(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if value > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if _positive_ascii_digits(text):
+            return str(int(text))
+    return None
 
 
 def _validate_track_ids(track_ids: Sequence[str]) -> List[str]:
@@ -923,11 +946,21 @@ def _validate_track_ids(track_ids: Sequence[str]) -> List[str]:
         if not isinstance(raw, str):
             raise ValueError("invalid track id")
         key = raw.strip()
-        if not key or not _TRACK_ID_PATTERN.fullmatch(key) or int(key.split(":", 1)[0]) <= 0:
+        if not key or not key.isascii():
             raise ValueError("invalid track id")
-        if key not in seen:
-            seen.add(key)
-            keys.append(key)
+        numeric_part, separator, album_part = key.partition(":")
+        if not _positive_ascii_digits(numeric_part):
+            raise ValueError("invalid track id")
+        if separator and (
+            not album_part
+            or ":" in album_part
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in album_part)
+        ):
+            raise ValueError("invalid track id")
+        normalized = str(int(numeric_part)) + (f":{album_part}" if separator else "")
+        if normalized not in seen:
+            seen.add(normalized)
+            keys.append(normalized)
     if not keys:
         raise ValueError("track_ids is required")
     return keys
@@ -942,11 +975,12 @@ def _validate_album_ids(album_ids: Sequence[str]) -> List[str]:
         if not isinstance(raw, str):
             raise ValueError("invalid album id")
         key = raw.strip()
-        if not key or not key.isascii() or not key.isdigit() or int(key) <= 0:
+        if not _positive_ascii_digits(key):
             raise ValueError("invalid album id")
-        if key not in seen:
-            seen.add(key)
-            keys.append(key)
+        normalized = str(int(key))
+        if normalized not in seen:
+            seen.add(normalized)
+            keys.append(normalized)
     if not keys:
         raise ValueError("album_ids is required")
     return keys
@@ -965,12 +999,14 @@ def _normalize_track(
     numeric_id, key_album_id = _split_track_key(track_key)
     target_album_id = preferred_album_id if preferred_album_id is not None else key_album_id
     if not isinstance(full, dict):
+        final_album_id = str(target_album_id) if target_album_id is not None else None
+        canonical_id = f"{numeric_id}:{final_album_id}" if final_album_id is not None else numeric_id
         return Track(
-            track_id=track_key,
+            track_id=canonical_id,
             title="",
             artists=(),
             album=None,
-            album_id=str(target_album_id) if target_album_id is not None else None,
+            album_id=final_album_id,
             duration_ms=None,
             available=False,
             isrc=None,
@@ -996,14 +1032,21 @@ def _normalize_track(
         chosen_album = albums[0]
     album = str(chosen_album.get("title")) if chosen_album and chosen_album.get("title") else None
     album_id = str(target_album_id) if target_album_id is not None else None
-    if album_id is None and chosen_album is not None and chosen_album.get("id") is not None:
-        album_id = str(chosen_album["id"])
+    if album_id is None:
+        for item in albums:
+            if item.get("id") is None:
+                continue
+            album_id = _response_positive_id(item.get("id"))
+            if album_id is None:
+                raise YandexProtocolError("invalid track album id")
+            break
+    canonical_id = f"{numeric_id}:{album_id}" if album_id is not None else numeric_id
     duration_ms = _positive_int(_first_value(full, "duration_ms", "durationMs"))
     available = full.get("available") is not False
     isrc_value = full.get("isrc")
     isrc = str(isrc_value) if isrc_value else None
     return Track(
-        track_id=track_key,
+        track_id=canonical_id,
         title=title,
         artists=tuple(artists_list),
         album=album,
@@ -1028,29 +1071,48 @@ def _favorite_entries(data: Any) -> List[Any]:
     raise YandexProtocolError("invalid favorite tracks response")
 
 
+def _favorite_album_id(value: Any) -> Optional[str]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise YandexProtocolError("invalid favorite album id")
+    if isinstance(value, int):
+        if value <= 0:
+            raise YandexProtocolError("invalid favorite album id")
+        return str(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text and value != "":
+            raise YandexProtocolError("invalid favorite album id")
+        if not _positive_ascii_digits(text):
+            raise YandexProtocolError("invalid favorite album id")
+        return str(int(text))
+    raise YandexProtocolError("invalid favorite album id")
+
+
 def _favorite_entry(raw: Any) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
     if not isinstance(raw, dict):
         raise YandexProtocolError("invalid favorite track entry")
     nested = raw.get("track") if isinstance(raw.get("track"), dict) else None
     base = nested or raw
-    numeric_id = _positive_int(_first_value(raw, "id"))
+    numeric_id = _response_positive_id(_first_value(raw, "id"))
     if numeric_id is None:
-        numeric_id = _positive_int(_first_value(base, "id"))
+        numeric_id = _response_positive_id(_first_value(base, "id"))
     if numeric_id is None:
         raise YandexProtocolError("invalid favorite track entry")
     album_value = _first_value(raw, "album_id", "albumId")
     if album_value in (None, "") and nested is not None:
         album_value = _first_value(nested, "album_id", "albumId")
-    album_id = str(album_value) if album_value not in (None, "") else None
+    album_id = _favorite_album_id(album_value)
     if album_id is None:
-        albums = [
-            item
-            for item in (base.get("albums") or [])
-            if isinstance(item, dict) and item.get("id") is not None
-        ]
-        if albums:
-            album_id = str(albums[0]["id"])
-    key = f"{numeric_id}:{album_id}" if album_id is not None else str(numeric_id)
+        for item in base.get("albums") or []:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            album_id = _response_positive_id(item.get("id"))
+            if album_id is None:
+                raise YandexProtocolError("invalid favorite album id")
+            break
+    key = f"{numeric_id}:{album_id}" if album_id is not None else numeric_id
     looks_full = nested is not None or any(field in raw for field in ("title", "artists", "albums"))
     full = nested if nested is not None else (raw if looks_full else None)
     return key, full, album_id

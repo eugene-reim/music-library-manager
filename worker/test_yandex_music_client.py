@@ -348,19 +348,32 @@ class TypedTrackAlbumTests(unittest.TestCase):
         requested = [str(number) for number in range(1, 102)] + ["1"]
         tracks = self.client(transport).get_tracks(requested)
 
-        self.assertEqual([track.track_id for track in tracks], [str(number) for number in range(1, 102)])
+        self.assertEqual(
+            [track.track_id for track in tracks],
+            [f"{number}:{number + 1000}" for number in range(1, 102)],
+        )
         self.assertEqual(tracks[0].title, "Track 1")
         self.assertEqual(tracks[0].artists, ("Artist",))
         self.assertEqual(tracks[0].album, "Album")
         self.assertEqual(tracks[0].album_id, "1001")
         self.assertEqual(tracks[0].duration_ms, 1001)
-        self.assertEqual(tracks[-1].track_id, "101")
+        self.assertEqual(tracks[-1].track_id, "101:1101")
         self.assertEqual(len(transport.requests), 2)
         self.assertEqual(transport.requests[0]["method"], "POST")
         self.assertTrue(transport.requests[0]["url"].endswith("/tracks"))
         self.assertEqual(len([item for item in transport.requests[0]["form"] if item[0] == "track-ids"]), 100)
         self.assertIn(("track-ids", "101"), transport.requests[1]["form"])
-        for invalid in ([], "101", ["abc"], ["101:201:301"], ["  "], ["101:"]):
+        for invalid in (
+            [],
+            "101",
+            ["abc"],
+            ["101:201:301"],
+            ["  "],
+            ["101:"],
+            ["١٢٣"],
+            ["123:\x00"],
+            ["123:\x7f"],
+        ):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     self.client(FakeTransport([])).get_tracks(invalid)
@@ -530,10 +543,36 @@ class TypedTrackAlbumTests(unittest.TestCase):
         self.assertEqual(snapshot.tracks[0].album, "Album One")
         self.assertEqual(snapshot.tracks[0].album_id, "201")
         self.assertEqual(snapshot.tracks[0].isrc, "ISRC101")
-        self.assertEqual(snapshot.tracks[1].track_id, "102")
+        self.assertEqual(snapshot.tracks[1].track_id, "102:202")
         self.assertEqual(snapshot.tracks[1].position, 1)
         self.assertEqual(snapshot.tracks[1].album_id, "202")
         self.assertEqual(snapshot.tracks[1].artists, ("Artist B",))
+
+    def test_canonical_track_id_derives_composite_from_response_album_when_requested_numeric(self):
+        track_transport = FakeTransport([
+            json_response({"result": [{
+                "id": 101,
+                "title": "Numeric Request",
+                "artists": [{"name": "A"}],
+                "albums": [{"id": 201, "title": "Album"}],
+            }]}),
+        ])
+        tracks = self.client(track_transport).get_tracks(["101"])
+        self.assertEqual(tracks[0].track_id, "101:201")
+        self.assertEqual(tracks[0].album_id, "201")
+
+        favorite_transport = FakeTransport([
+            json_response({"result": [{"id": 301}]}),
+            json_response({"result": [{
+                "id": 301,
+                "title": "Favorite",
+                "artists": [{"name": "B"}],
+                "albums": [{"id": 401, "title": "Fav Album"}],
+            }]}),
+        ])
+        favorite = self.client(favorite_transport).fetch_favorite_tracks(uid=1)[0]
+        self.assertEqual(favorite.track_id, "301:401")
+        self.assertEqual(favorite.album_id, "401")
 
 
 class AccountFavoritesTests(unittest.TestCase):
@@ -717,6 +756,9 @@ class AccountFavoritesTests(unittest.TestCase):
             {"result": {"library": {"tracks": "bad"}}},
             {"result": ["bad"]},
             {"result": [{"title": "No Id"}]},
+            {"result": [{"id": 301, "album_id": "bad id"}]},
+            {"result": [{"id": 301, "album_id": True}]},
+            {"result": [{"id": 301, "album_id": 0}]},
         ):
             with self.subTest(payload=payload):
                 with self.assertRaises(YandexProtocolError):
@@ -726,6 +768,17 @@ class AccountFavoritesTests(unittest.TestCase):
             self.client(transport, max_retries=2).fetch_favorite_tracks(uid=1)
         self.assertEqual(len(transport.requests), 1)
         self.assertNotIn("token-secret-value", str(caught.exception))
+
+    def test_track_and_album_response_ids_reject_malformed_values(self):
+        for method, args, payload in (
+            ("get_tracks", (["101"],), {"result": [{"id": "abc"}]}),
+            ("get_tracks", (["101"],), {"result": [{"id": True}]}),
+            ("get_albums", (["10"],), {"result": [{"id": "abc"}]}),
+            ("get_albums", (["10"],), {"result": [{"id": True}]}),
+        ):
+            with self.subTest(method=method, payload=payload):
+                with self.assertRaises(YandexProtocolError):
+                    getattr(self.client(FakeTransport([json_response(payload)])), method)(*args)
 
 
 class YandexMusicClientTests(unittest.TestCase):
@@ -843,6 +896,27 @@ class YandexMusicClientTests(unittest.TestCase):
         with self.assertRaises(YandexUnavailableError):
             self.client(server_transport, max_retries=1).fetch_playlist("lk.server")
         self.assertEqual(len(server_transport.requests), 2)
+
+    def test_invalid_non_positive_and_past_retry_after_fall_back_to_backoff(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "0"}, b"{}"),
+            HttpResponse(429, {"Retry-After": "-5"}, b"{}"),
+            HttpResponse(429, {"Retry-After": "Thu, 01 Jan 1970 00:00:00 GMT"}, b"{}"),
+            HttpResponse(500, {"Retry-After": "invalid"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=4).fetch_playlist("lk.fallback")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [0.5, 1.0, 2.0, 4.0])
+
+    def test_retry_after_http_date_with_timezone_offset_uses_utc_delta(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "Thu, 01 Jan 1970 01:00:10 +0100"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=1).fetch_playlist("lk.tz")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [10.0])
 
     def test_retry_after_header_is_capped(self):
         transport = FakeTransport([
