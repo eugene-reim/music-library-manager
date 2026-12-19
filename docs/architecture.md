@@ -8,7 +8,7 @@ Detailed contracts for the API, jobs, errors, retry, audit and data ownership ar
 
 ## Current foundation
 
-The `music-catalog` cataloging worker currently runs in the `media` Compose project on the server. It uses Beets for importing and moving files, Mutagen for tags and a separate catalog SQLite database.
+The `music-catalog` cataloging worker currently runs in the `media` Compose project on the server. The new worker imports and moves files with its own path contract and Mutagen tag writer, and uses a separate catalog SQLite database. Beets is not part of the new worker runtime.
 
 Current pipeline:
 
@@ -20,8 +20,8 @@ inbox
   -> version classification
   -> exact and acoustic duplicate checks
   -> MusicBrainz or manual confirmation
-  -> Beets: move to library
   -> Mutagen: write clean tags
+  -> safe move into the canonical library path
   -> catalog.sqlite3
 ```
 
@@ -87,7 +87,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 ### Worker
 
-- Python 3.12, the existing audio pipeline, Beets as a tagging and file movement tool, Mutagen for tags, FFprobe, FFmpeg with `-xerror`, SHA256 and Chromaprint through `fpcalc`.
+- Python 3.12, the existing audio pipeline, an in-house library path contract and safe importer, Mutagen for tags, FFprobe, FFmpeg with `-xerror`, SHA256 and Chromaprint through `fpcalc`.
 - Sole writer of the domain catalog and `inbox`, `library`, `quarantine` volumes.
 - Claims jobs from SQLite atomically with a lease, executes them idempotently and records results in the catalog, history and audit.
 - Calls MusicBrainz and Yandex Music adapters only from the worker process.
@@ -130,7 +130,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 4. The classifier identifies the version and flags: original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up and others.
 5. Exact duplicates are checked by SHA256, and acoustic duplicates by Chromaprint and version.
 6. MusicBrainz searches for an exact match; ambiguity, no match, a similar version or a version collision sends the record to `quarantine` and `review_queue`.
-7. An exact match is imported through Beets into `library`, and Mutagen writes tags.
+7. An exact match gets tags through Mutagen and is safely moved into `library` under the canonical path contract without overwriting existing files.
 8. Worker updates the domain catalog, history, sources, quality and audit in short transactions.
 
 ### Review decision

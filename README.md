@@ -67,6 +67,7 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/metadata-pipeline.md](docs/metadata-pipeline.md)
 - [docs/quality-upgrades.md](docs/quality-upgrades.md)
 - [docs/review-workflow.md](docs/review-workflow.md)
+- [docs/library-contract.md](docs/library-contract.md)
 - [docs/version-protection.md](docs/version-protection.md)
 - [docs/github-workflow.md](docs/github-workflow.md)
 - [docs/yandex-playlist-monitor.md](docs/yandex-playlist-monitor.md)
@@ -75,6 +76,7 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [ADR 0001: technology baseline](docs/decisions/0001-technology-baseline.md)
 - [ADR 0002: API boundaries, background jobs and data ownership](docs/decisions/0002-api-boundaries-and-data-flow.md)
 - [ADR 0003: SvelteKit frontend stack](docs/decisions/0003-sveltekit-frontend.md)
+- [ADR 0004: library path and tag contract without Beets](docs/decisions/0004-library-path-and-tag-contract.md)
 
 ## Development
 

@@ -16,7 +16,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV=/opt/venv \
     PATH="/opt/venv/bin:${PATH}" \
     HOME=/tmp \
-    BEET_BIN=/opt/venv/bin/beet \
     MLM_ENVIRONMENT=production \
     MLM_DATABASE_PATH=/music/database/catalog.sqlite3 \
     MLM_FRONTEND_DIST_PATH=/app/frontend/build \

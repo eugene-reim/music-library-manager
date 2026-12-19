@@ -39,8 +39,6 @@ services:
       MUSIC_QUARANTINE: /music/quarantine
       MUSIC_DATABASE_DIR: /music/database
       MUSIC_CONFIG_DIR: /config
-      BEET_CONFIG: /config/config.yaml
-      BEET_BIN: /opt/venv/bin/beet
       MUSICBRAINZ_ENABLED: ${MUSICBRAINZ_ENABLED:-1}
     volumes:
       - type: bind

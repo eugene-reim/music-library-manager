@@ -37,7 +37,7 @@ Any mismatch, missing candidate duration, conflicting existing tag value or miss
 - `evidence.comparisons`: field-by-field status and values for the selected match or single rejected candidate;
 - `evidence.candidates`: evaluated candidate identifiers, status, rejection reasons and comparisons, plus candidate counters.
 
-Exactly one eligible candidate imports through Beets and writes tags. Zero eligible candidates or more than one eligible candidate sends the file to `quarantine/metadata_review/` and `review_queue` as `metadata_review`; existing tags are not rewritten.
+Exactly one eligible candidate is imported through the in-house library importer, which writes tags and safely moves the file under the canonical path contract. Zero eligible candidates or more than one eligible candidate sends the file to `quarantine/metadata_review/` and `review_queue` as `metadata_review`; existing tags are not rewritten.
 
 ## Decision storage
 
@@ -54,4 +54,4 @@ MusicBrainz unavailability keeps the existing retry behavior: the file stays in 
 
 `worker/test_metadata_pipeline.py` covers validation commands, decode failure, tag/filename extraction, exact/ambiguous/no-candidate decisions, duration/version/album/tag conflicts, qualifier matching, UTC timestamps and manual override decisions.
 
-`worker/test_watch_inbox_metadata.py` covers the full `process_file` review path, version-conflict review, matched import history/decision content and manual override decision storage without network, beets or real audio tools.
+`worker/test_watch_inbox_metadata.py` covers the full `process_file` review path, version-conflict review, matched import history/decision content and manual override decision storage without network or real audio tools.

@@ -10,15 +10,13 @@ The service belongs to the existing Compose project `media` at `/opt/docker/medi
 4. The classifier detects the version: original, remix, acoustic, slowed, sped_up, live, radio_edit, extended, remaster and other flags.
 5. Exact and acoustic duplicates are checked.
 6. MusicBrainz searches for an exact match by title, artist and duration. Ambiguity, no match or a similar version sends the file to review.
-7. An exact match is imported through Beets into `library`.
-8. Tags are written through Mutagen: artist, title, album, album artist, numbers, date and MusicBrainz ID.
+7. Tags are written through Mutagen: artist, title, album, album artist, numbers, date, compilation and MusicBrainz IDs.
+8. An exact match is moved into `library` through the in-house safe importer without overwriting existing files.
 9. The file, recording, artists, version, release, quality and history are stored in the separate catalog database.
 
 ## Locations
 
 - Compose service: `music-catalog` in the `media` project.
-- Beets configuration: `/opt/docker/media/music-catalog/config/config.yaml`.
-- Beets database: `/opt/docker/media/music-catalog/config/library.db`.
 - Catalog database: `/home/eugene/Music/database/catalog.sqlite3`.
 - Scripts: `/opt/docker/media/music-catalog/scripts/`.
 - Music volumes: only `inbox`, `library`, `quarantine` and `database`.
@@ -66,14 +64,14 @@ docker exec music-catalog /lsiopy/bin/python3 /scripts/catalog_admin.py requeue 
 
 `approve` stores manual metadata in `manual_overrides`, returns the file from quarantine to `inbox`, and the watcher imports it without querying MusicBrainz. `reject` does not delete the file; it only closes the queue record. `requeue` returns the record to automatic processing without manual metadata.
 
-For releases, the path is `$albumartist/$year - $album/$track $title` without `%aunique{}`, so tracks from one album land in one folder even when imported one by one. A track without a release is imported as a single in `$artist/$title`.
+For releases, the path is `<albumartist>/<year> - <album>/<track> <title>` so tracks from one album land in one folder even when imported one by one. Compilations use `Compilations/<year> - <album>/<track> <title>`. A track without a release is imported as a single in `<artist>/<title>`. See [library-contract.md](../docs/library-contract.md) for the full path and tag rules.
 
 ## Quarantine reasons
 
 - `decode_failed`, `fingerprint_failed`, `missing_metadata`;
 - `duplicate_exact`, `duplicate_acoustic`;
 - `review_similar_version`, `review_possible_duplicate`, `review_version_collision`;
-- `metadata_review`, `import_failed`, `tag_write_failed`, `internal_error`.
+- `metadata_review`, `import_failed`, `internal_error`.
 
 All questionable files remain in `quarantine/<reason>/` with a `.reason.json` file and a `review_queue` record.
 

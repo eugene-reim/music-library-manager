@@ -23,7 +23,7 @@ Invalid values fail with `ValueError` before processing. `compare_fingerprints` 
 
 ## Duplicate policies
 
-- Exact SHA256 match: `duplicate_exact` (`same_sha256`). Detected before Beets library import or tag move; the incoming file is quarantined as `duplicate_exact` without a review item, and the matched file identity is stored.
+- Exact SHA256 match: `duplicate_exact` (`same_sha256`). Detected before library import or tag move; the incoming file is quarantined as `duplicate_exact` without a review item, and the matched file identity is stored.
 - Same version key + high similarity/coverage: `duplicate_acoustic` (`same_version_duplicate`). Incoming file is quarantined without review and no second catalog file is created.
 - Different version key + high similarity/coverage: `review_similar_version` (`similar_different_version`). Creates a review item with both candidates; existing active file stays untouched.
 - Medium similarity with title or version match: `review_possible_duplicate` (`possible_duplicate`). Creates a review item; nothing is merged or deleted.
