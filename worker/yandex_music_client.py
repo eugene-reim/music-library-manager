@@ -607,74 +607,25 @@ class YandexMusicClient:
                 seen_keys.add(track_key)
                 keys.append(track_key)
 
-        full_tracks: Dict[str, Dict[str, Any]] = {}
-        for start in range(0, len(keys), _TRACK_CHUNK_SIZE):
-            chunk = keys[start:start + _TRACK_CHUNK_SIZE]
-            form = [("track-ids", key) for key in chunk]
-            form.append(("with-positions", "True"))
-            result = self._request_json("POST", "/tracks", form=form)
-            if not isinstance(result, list):
-                raise YandexProtocolError("invalid tracks response")
-            for item in result:
-                if isinstance(item, dict) and item.get("id") is not None:
-                    full_tracks[str(item["id"])] = item
-
+        full_tracks = self._fetch_full_tracks_by_numeric(keys, lenient=True, with_positions=True)
         normalized_tracks = []
         for position, short in enumerate(shorts):
             key = short["_track_key"]
             numeric_id = short["_numeric_id"]
             nested = short.get("track") if isinstance(short.get("track"), dict) else None
             full = nested or full_tracks.get(numeric_id)
-            if full is None:
-                title = str(short.get("title") or "")
-                artists: Tuple[str, ...] = ()
-                album = None
-                duration_ms = None
-                available = False
-                isrc = None
-            else:
-                title_value = full.get("title")
-                title = str(title_value) if title_value is not None else ""
-                artists_list = []
-                for artist in full.get("artists") or []:
-                    if isinstance(artist, dict):
-                        name = artist.get("name")
-                        if name:
-                            artists_list.append(str(name))
-                if not artists_list and full.get("ugc_artist_name"):
-                    artists_list.append(str(full["ugc_artist_name"]))
-                artists = tuple(artists_list)
-                albums = [item for item in (full.get("albums") or []) if isinstance(item, dict)]
-                chosen_album = None
-                target_album_id = short.get("_album_id")
-                if target_album_id:
-                    for item in albums:
-                        if item.get("id") is not None and str(item.get("id")) == target_album_id:
-                            chosen_album = item
-                            break
-                if chosen_album is None and albums:
-                    chosen_album = albums[0]
-                album = str(chosen_album.get("title")) if chosen_album and chosen_album.get("title") else None
-                duration_ms = _positive_int(full.get("duration_ms", full.get("durationMs")))
-                available = full.get("available") is not False
-                isrc_value = full.get("isrc")
-                isrc = str(isrc_value) if isrc_value else None
-            album_id = short.get("_album_id")
-            if album_id is None and full is not None:
-                albums = [item for item in (full.get("albums") or []) if isinstance(item, dict) and item.get("id") is not None]
-                if albums:
-                    album_id = str(albums[0]["id"])
+            track = _normalize_track(full, key, short.get("_album_id"))
             normalized_tracks.append(
                 PlaylistTrack(
-                    track_id=key,
+                    track_id=track.track_id,
                     position=position,
-                    title=title,
-                    artists=artists,
-                    album=album,
-                    duration_ms=duration_ms,
-                    album_id=album_id,
-                    available=available,
-                    isrc=isrc,
+                    title=track.title,
+                    artists=track.artists,
+                    album=track.album,
+                    duration_ms=track.duration_ms,
+                    album_id=track.album_id,
+                    available=track.available,
+                    isrc=track.isrc,
                 )
             )
         title_value = data.get("title")
@@ -683,6 +634,74 @@ class YandexMusicClient:
             title=str(title_value) if title_value is not None else None,
             tracks=normalized_tracks,
         )
+
+    def _fetch_full_tracks_by_numeric(
+        self,
+        keys: Sequence[str],
+        *,
+        lenient: bool = False,
+        with_positions: bool = False,
+    ) -> Dict[str, Dict[str, Any]]:
+        full_tracks: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(keys), _TRACK_CHUNK_SIZE):
+            chunk = keys[start:start + _TRACK_CHUNK_SIZE]
+            form = [("track-ids", key) for key in chunk]
+            if with_positions:
+                form.append(("with-positions", "True"))
+            result = self._request_json("POST", "/tracks", form=form)
+            if not isinstance(result, list):
+                raise YandexProtocolError("invalid tracks response")
+            for item in result:
+                if not isinstance(item, dict) or item.get("id") is None:
+                    if lenient:
+                        continue
+                    raise YandexProtocolError("invalid track item")
+                full_tracks[str(item["id"])] = item
+        return full_tracks
+
+    def get_tracks(self, track_ids: Sequence[str]) -> List["Track"]:
+        keys = _validate_track_ids(track_ids)
+        tracks: List[Track] = []
+        for start in range(0, len(keys), _TRACK_CHUNK_SIZE):
+            chunk = keys[start:start + _TRACK_CHUNK_SIZE]
+            full_tracks = self._fetch_full_tracks_by_numeric(chunk, lenient=False)
+            for key in chunk:
+                numeric_id, album_id = _split_track_key(key)
+                full = full_tracks.get(numeric_id)
+                tracks.append(_normalize_track(full, key, album_id))
+        return tracks
+
+    def get_albums(self, album_ids: Sequence[str]) -> List["Album"]:
+        keys = _validate_album_ids(album_ids)
+        albums: List[Album] = []
+        for start in range(0, len(keys), _TRACK_CHUNK_SIZE):
+            chunk = keys[start:start + _TRACK_CHUNK_SIZE]
+            form = [("album-ids", album_id) for album_id in chunk]
+            result = self._request_json("POST", "/albums", form=form)
+            if not isinstance(result, list):
+                raise YandexProtocolError("invalid albums response")
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for item in result:
+                if not isinstance(item, dict) or item.get("id") is None:
+                    raise YandexProtocolError("invalid album item")
+                by_id[str(item["id"])] = item
+            for album_id in chunk:
+                raw = by_id.get(album_id)
+                if raw is None:
+                    albums.append(Album(album_id, "", (), None, None, False))
+                    continue
+                title_value = raw.get("title")
+                title = str(title_value) if title_value is not None else ""
+                artists = tuple(
+                    str(artist["name"])
+                    for artist in (raw.get("artists") or [])
+                    if isinstance(artist, dict) and artist.get("name")
+                )
+                year = _positive_int(raw.get("year"))
+                track_count = _positive_int(_first_value(raw, "track_count", "trackCount"))
+                available = raw.get("available") is not False
+                albums.append(Album(album_id, title, artists, year, track_count, available))
+        return albums
 
     def get_download_options(self, track_id: str) -> List["DownloadOption"]:
         encoded_id = urllib.parse.quote(str(track_id), safe=":")
@@ -829,6 +848,131 @@ def _positive_int(value: Any) -> Optional[int]:
     except (TypeError, ValueError):
         return None
     return number if number > 0 else None
+
+
+_TRACK_ID_PATTERN = re.compile(r"^\d+(?::[^\s:]+)?$")
+
+
+def _validate_track_ids(track_ids: Sequence[str]) -> List[str]:
+    if isinstance(track_ids, (str, bytes)) or not isinstance(track_ids, Sequence):
+        raise ValueError("track_ids must be a non-empty sequence")
+    keys: List[str] = []
+    seen = set()
+    for raw in track_ids:
+        if not isinstance(raw, str):
+            raise ValueError("invalid track id")
+        key = raw.strip()
+        if not key or not _TRACK_ID_PATTERN.fullmatch(key) or int(key.split(":", 1)[0]) <= 0:
+            raise ValueError("invalid track id")
+        if key not in seen:
+            seen.add(key)
+            keys.append(key)
+    if not keys:
+        raise ValueError("track_ids is required")
+    return keys
+
+
+def _validate_album_ids(album_ids: Sequence[str]) -> List[str]:
+    if isinstance(album_ids, (str, bytes)) or not isinstance(album_ids, Sequence):
+        raise ValueError("album_ids must be a non-empty sequence")
+    keys: List[str] = []
+    seen = set()
+    for raw in album_ids:
+        if not isinstance(raw, str):
+            raise ValueError("invalid album id")
+        key = raw.strip()
+        if not key or not key.isascii() or not key.isdigit() or int(key) <= 0:
+            raise ValueError("invalid album id")
+        if key not in seen:
+            seen.add(key)
+            keys.append(key)
+    if not keys:
+        raise ValueError("album_ids is required")
+    return keys
+
+
+def _split_track_key(track_key: str) -> Tuple[str, Optional[str]]:
+    parts = str(track_key).split(":", 1)
+    return parts[0], parts[1] if len(parts) > 1 else None
+
+
+def _normalize_track(
+    full: Optional[Dict[str, Any]],
+    track_key: str,
+    preferred_album_id: Optional[str] = None,
+) -> "Track":
+    numeric_id, key_album_id = _split_track_key(track_key)
+    target_album_id = preferred_album_id if preferred_album_id is not None else key_album_id
+    if not isinstance(full, dict):
+        return Track(
+            track_id=track_key,
+            title="",
+            artists=(),
+            album=None,
+            album_id=str(target_album_id) if target_album_id is not None else None,
+            duration_ms=None,
+            available=False,
+            isrc=None,
+        )
+    title_value = full.get("title")
+    title = str(title_value) if title_value is not None else ""
+    artists_list = []
+    for artist in full.get("artists") or []:
+        if isinstance(artist, dict):
+            name = artist.get("name")
+            if name:
+                artists_list.append(str(name))
+    if not artists_list and full.get("ugc_artist_name"):
+        artists_list.append(str(full["ugc_artist_name"]))
+    albums = [item for item in (full.get("albums") or []) if isinstance(item, dict)]
+    chosen_album = None
+    if target_album_id:
+        for item in albums:
+            if item.get("id") is not None and str(item.get("id")) == str(target_album_id):
+                chosen_album = item
+                break
+    if chosen_album is None and albums:
+        chosen_album = albums[0]
+    album = str(chosen_album.get("title")) if chosen_album and chosen_album.get("title") else None
+    album_id = str(target_album_id) if target_album_id is not None else None
+    if album_id is None and chosen_album is not None and chosen_album.get("id") is not None:
+        album_id = str(chosen_album["id"])
+    duration_ms = _positive_int(_first_value(full, "duration_ms", "durationMs"))
+    available = full.get("available") is not False
+    isrc_value = full.get("isrc")
+    isrc = str(isrc_value) if isrc_value else None
+    return Track(
+        track_id=track_key,
+        title=title,
+        artists=tuple(artists_list),
+        album=album,
+        album_id=album_id,
+        duration_ms=duration_ms,
+        available=available,
+        isrc=isrc,
+    )
+
+
+@dataclass(frozen=True)
+class Track:
+    track_id: str
+    title: str
+    artists: Tuple[str, ...]
+    album: Optional[str]
+    album_id: Optional[str]
+    duration_ms: Optional[int]
+    available: bool = True
+    isrc: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class Album:
+    album_id: str
+    title: str
+    artists: Tuple[str, ...]
+    year: Optional[int] = None
+    track_count: Optional[int] = None
+    available: bool = True
 
 
 @dataclass(frozen=True)
