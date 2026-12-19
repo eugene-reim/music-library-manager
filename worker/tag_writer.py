@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3, TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TXXX, ID3NoHeaderError
+from mutagen.id3 import ID3, TALB, TCMP, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TXXX, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4FreeForm
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
@@ -71,9 +71,17 @@ def _write_id3(path, meta):
         tags.delall(frame_id)
         if value:
             tags.add(values[frame_id](encoding=3, text=[value]))
+    tags.delall("TCMP")
+    if meta.get("compilation"):
+        tags.add(TCMP(encoding=3, text=["1"]))
+    vorbis_to_meta = {
+        "musicbrainz_trackid": "mb_recording_id",
+        "musicbrainz_albumid": "mb_release_id",
+        "musicbrainz_releasegroupid": "mb_releasegroupid",
+    }
     for field, description in MB_TXXX.items():
         tags.delall("TXXX:" + description)
-        value = _clean_text(meta.get(field))
+        value = _clean_text(meta.get(vorbis_to_meta[field]))
         if value:
             tags.add(TXXX(encoding=3, desc=description, text=[value]))
     tags.save(path)
@@ -94,6 +102,7 @@ def _write_vorbis(file_obj, meta):
         "musicbrainz_trackid": _clean_text(meta.get("mb_recording_id")),
         "musicbrainz_albumid": _clean_text(meta.get("mb_release_id")),
         "musicbrainz_releasegroupid": _clean_text(meta.get("mb_releasegroupid")),
+        "compilation": "1" if meta.get("compilation") else None,
     }
     for key, value in values.items():
         if value:
@@ -129,13 +138,22 @@ def _write_mp4(file_obj, meta):
         tags["disk"] = [(disc, 0)]
     elif "disk" in tags:
         del tags["disk"]
+    if meta.get("compilation"):
+        tags["cpil"] = True
+    elif "cpil" in tags:
+        del tags["cpil"]
     freeform = {
         "musicbrainz_trackid": "----:com.apple.iTunes:MusicBrainz Track Id",
         "musicbrainz_albumid": "----:com.apple.iTunes:MusicBrainz Album Id",
         "musicbrainz_releasegroupid": "----:com.apple.iTunes:MusicBrainz Release Group Id",
     }
+    vorbis_to_meta = {
+        "musicbrainz_trackid": "mb_recording_id",
+        "musicbrainz_albumid": "mb_release_id",
+        "musicbrainz_releasegroupid": "mb_releasegroupid",
+    }
     for field, key in freeform.items():
-        value = _clean_text(meta.get(field))
+        value = _clean_text(meta.get(vorbis_to_meta[field]))
         if value:
             tags[key] = [MP4FreeForm(value.encode("utf-8"))]
         elif key in tags:
