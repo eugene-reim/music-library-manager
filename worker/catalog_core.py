@@ -9,21 +9,97 @@ import numpy as np
 
 SCHEMA_VERSION = 2
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
-VERSION_PATTERNS = [
-    ("slowed", r"\bslowed(?:\s+down)?\b|\bslowed\s*\+\s*reverb\b"),
-    ("sped_up", r"\bsped[- ]?up\b|\bspeed(?:ed)?[- ]?up\b|\bnightcore\b"),
-    ("remix", r"\bremix\b|\brmx\b|\bbootleg\b|\bmashup\b|\bflip\b|\brework\b"),
-    ("acoustic", r"\bacoustic\b|\bunplugged\b"),
-    ("instrumental", r"\binstrumental\b|\bkaraoke\b"),
-    ("live", r"[\(\[]\s*live\b|\blive\s+(?:at|from|in|version|recording|session|concert)\b|\s[-\u2013\u2014]\s*live\b|\bconcert\b"),
-    ("radio_edit", r"\bradio\s+edit\b"),
-    ("extended", r"\bextended(?:\s+mix|\s+version)?\b"),
-    ("remaster", r"\bremaster(?:ed)?\b"),
-    ("cover", r"\bcover\b"),
-    ("bass_boosted", r"\bbass\s+boosted\b"),
-    ("8d", r"\b8d\b"),
+VERSION_CONTEXT_WORDS = (
+    r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
+    r"исполнение|версия|микс|редакция|запись|концерт)"
+)
+VERSION_PRIORITY = [
+    "slowed",
+    "sped_up",
+    "remix",
+    "acoustic",
+    "instrumental",
+    "live",
+    "radio_edit",
+    "extended",
+    "remaster",
+    "cover",
+    "bass_boosted",
+    "8d",
+    "other",
 ]
-VERSION_PRIORITY = ["slowed", "sped_up", "remix", "acoustic", "instrumental", "live", "radio_edit", "extended", "remaster", "cover", "bass_boosted", "8d", "other"]
+
+
+def _direct_marker(term):
+    return rf"(?<!\w)(?:{term})(?!\w)"
+
+
+def _contextual_marker(term):
+    return (
+        rf"[\(\[][^)\]]*(?<!\w)(?:{term})(?!\w)[^)\]]*[\)\]]"
+        rf"|\s[-\u2013\u2014]\s*(?:\d{{4}}\s+)?(?:{term})(?:\s+\d{{4}})?\b"
+        rf"|(?:^|\s)(?:{term})(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS}\b"
+        rf"|(?:^|\s){VERSION_CONTEXT_WORDS}(?:\s*[- ]\s*|\s+)(?:{term})\b"
+        rf"|(?:^|\s)(?:{term})\s+\d{{4}}\s*$"
+    )
+
+
+def _segment_marker(term):
+    return (
+        rf"^(?:\d{{4}}\s+)?(?:{term})"
+        rf"(?:(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS})?"
+        rf"(?:\s+\d{{4}})?$"
+    )
+
+
+VERSION_TERMS = [
+    ("slowed", r"slowed(?:\s+down)?|замедленн\w*|замедлено|слоудаун", "direct"),
+    ("sped_up", r"sped[- ]?up|speed(?:ed)?[- ]?up|nightcore|ускоренн\w*|ускорено|спид[- ]?ап|найткор", "direct"),
+    ("remix", r"remix|rmx|bootleg|mashup|flip|rework|рем[ие]кс\w*|бутлег|мэшап", "direct"),
+    (
+        "acoustic",
+        r"acoustic|unplugged|акустик\w*|акустическ\w*|анплагд",
+        "context",
+    ),
+    (
+        "instrumental",
+        r"instrumental|karaoke|минусовк\w*|инструментал\w*|караоке",
+        "context",
+    ),
+    (
+        "live",
+        r"live(?:\s+(?:at|from|in|version|recording|session|concert)\b[^)\]]*)?|"
+        r"концертн\w*|живое\s+исполнение|живь[её]м|концерт",
+        "context",
+    ),
+    ("radio_edit", r"radio\s+edit|радио[- ]?(?:версия|редакция)", "direct"),
+    ("extended", r"extended|расширенн\w*|удлин[её]нн\w*", "context"),
+    ("remaster", r"remaster\w*|ремастер\w*|ремастеринг", "context"),
+    ("cover", r"cover|кавер", "context"),
+    ("bass_boosted", r"bass\s+boosted|бас\s*буст(?:ед)?", "direct"),
+    ("8d", r"8d", "direct"),
+]
+
+VERSION_PATTERNS = [
+    (name, _direct_marker(term) if mode == "direct" else _contextual_marker(term))
+    for name, term, mode in VERSION_TERMS
+]
+VERSION_SEGMENT_PATTERNS = [
+    (name, _direct_marker(term) if mode == "direct" else _segment_marker(term))
+    for name, term, mode in VERSION_TERMS
+]
+VERSION_SUFFIX_PATTERNS = []
+for _name, _term, _mode in VERSION_TERMS:
+    if _mode == "direct":
+        VERSION_SUFFIX_PATTERNS.append(rf"\s*(?<!\w)(?:{_term})(?!\w)(?:\s+\d{{4}})?\s*$")
+    else:
+        VERSION_SUFFIX_PATTERNS.append(
+            rf"\s+(?:{_term})(?:\s*[- ]\s*|\s+){VERSION_CONTEXT_WORDS}\b\s*$"
+        )
+        VERSION_SUFFIX_PATTERNS.append(
+            rf"\s+{VERSION_CONTEXT_WORDS}(?:\s*[- ]\s*|\s+)(?:{_term})\b\s*$"
+        )
+        VERSION_SUFFIX_PATTERNS.append(rf"\s+(?:{_term})\s+\d{{4}}\s*$")
 
 
 def now_iso():
@@ -67,19 +143,58 @@ def artists_match(input_artist, mb_names):
     return input_tokens.issubset(mb_tokens) or mb_tokens.issubset(input_tokens)
 
 
-def _marker_present(text):
+def primary_artist_name(artist_or_metadata):
+    if isinstance(artist_or_metadata, dict):
+        artists = artist_or_metadata.get("artists")
+        if artists:
+            for role in ("primary", "featured"):
+                for artist in artists:
+                    if not isinstance(artist, dict) or artist.get("role") != role:
+                        continue
+                    name = str(artist.get("name") or "").strip()
+                    if name:
+                        return name
+            for artist in artists:
+                if isinstance(artist, dict):
+                    name = str(artist.get("name") or "").strip()
+                    if name:
+                        return name
+        display = str(artist_or_metadata.get("artist_display") or "")
+    else:
+        display = str(artist_or_metadata or "")
+    parts = split_artists(display)
+    return parts[0] if parts else display.strip()
+
+
+def make_version_key(artist_or_metadata, version):
+    primary = primary_artist_name(artist_or_metadata)
+    flags = sorted(set(version.get("flags") or []))
+    return (
+        f"{norm_text(version.get('base_title'))}|{norm_text(primary)}|"
+        f"{version.get('version_type') or 'original'}|{','.join(flags)}"
+    )
+
+
+def _marker_present(text, standalone=False):
     lowered = (text or "").casefold()
-    return any(re.search(pattern, lowered, flags=re.IGNORECASE) for _, pattern in VERSION_PATTERNS)
+    patterns = VERSION_SEGMENT_PATTERNS if standalone else VERSION_PATTERNS
+    return any(re.search(pattern, lowered, flags=re.IGNORECASE) for _, pattern in patterns)
 
 
 def _strip_markers(text):
     result = text
     for _ in range(4):
-        updated = re.sub(r"\s*[\(\[\{][^)\]\}]*[\)\]\}]", lambda match: "" if _marker_present(match.group(0)) else match.group(0), result)
-        parts = re.split(r"(\s+-\s+)", updated)
-        while len(parts) >= 3 and _marker_present(parts[-1]):
+        updated = re.sub(
+            r"\s*[\(\[\{][^)\]\}]*[\)\]\}]",
+            lambda match: "" if _marker_present(match.group(0)) else match.group(0),
+            result,
+        )
+        parts = re.split(r"(\s+[-\u2013\u2014]\s+)", updated)
+        while len(parts) >= 3 and _marker_present(parts[-1], standalone=True):
             parts = parts[:-2]
         updated = "".join(parts).strip()
+        for pattern in VERSION_SUFFIX_PATTERNS:
+            updated = re.sub(pattern, "", updated, flags=re.IGNORECASE).strip()
         if updated == result:
             break
         result = updated
@@ -540,7 +655,8 @@ class CatalogDB:
 
     def active_fingerprints(self):
         rows = self.conn.execute(
-            """SELECT f.id, f.path, f.fingerprint, f.duration, r.version_key, r.title, r.id AS recording_id
+            """SELECT f.id, f.path, f.fingerprint, f.duration, f.sha256, f.quality_label,
+                      r.version_key, r.title, r.version_type, r.version_flags, r.id AS recording_id
                FROM files f JOIN recordings r ON r.id=f.recording_id
                WHERE f.status='active' ORDER BY f.id"""
         ).fetchall()
@@ -563,15 +679,18 @@ class CatalogDB:
 
     def active_version_key_exists(self, version_key):
         return self.conn.execute(
-            "SELECT f.id, f.path, r.title FROM files f JOIN recordings r ON r.id=f.recording_id WHERE f.status='active' AND r.version_key=?",
+            """SELECT f.id, f.path, r.title, r.id AS recording_id, r.version_key,
+                      r.version_type, r.version_flags, f.duration, f.sha256, f.quality_label
+               FROM files f JOIN recordings r ON r.id=f.recording_id
+               WHERE f.status='active' AND r.version_key=?""",
             (version_key,),
         ).fetchone()
 
     def record_import(self, meta, version, file_info, confidence):
-        work_artist = meta.get("albumartist") or meta.get("artist_display") or ""
+        work_artist = primary_artist_name(meta)
         work_key = f"{norm_text(version['base_title'])}|{norm_text(work_artist)}"
         flags_json = json.dumps(version["flags"], ensure_ascii=False)
-        version_key = f"{work_key}|{version['version_type']}|{','.join(version['flags'])}"
+        version_key = make_version_key(meta, version)
         stamp = now_iso()
         with self.conn:
             row = self.conn.execute("SELECT id FROM works WHERE work_key=?", (work_key,)).fetchone()
