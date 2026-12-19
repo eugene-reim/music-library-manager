@@ -20,6 +20,7 @@ from catalog_core import (
     classify_version,
     compare_fingerprints,
     fingerprint_from_raw,
+    make_version_key,
     norm_text,
     quality_info,
     sha256_file,
@@ -129,11 +130,6 @@ def fingerprint_audio(path):
     if len(values) < 25:
         raise RuntimeError("fpcalc fingerprint is too short")
     return b"".join(int(value).to_bytes(4, "little", signed=False) for value in values)
-
-
-def make_version_key(artist_display, version):
-    work_key = f"{norm_text(version['base_title'])}|{norm_text(artist_display)}"
-    return f"{work_key}|{version['version_type']}|{','.join(version['flags'])}"
 
 
 def unique_quarantine_path(source, reason):
@@ -528,7 +524,7 @@ def process_file(path, db):
         )
         version = classify_version(meta["title"])
         confidence = decision["confidence"]
-    final_version_key = make_version_key(meta["artist_display"], version)
+    final_version_key = make_version_key(meta, version)
     collision = db.active_version_key_exists(final_version_key)
     if collision:
         if override:

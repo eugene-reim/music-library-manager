@@ -131,6 +131,38 @@ def artists_match(input_artist, mb_names):
     return input_tokens.issubset(mb_tokens) or mb_tokens.issubset(input_tokens)
 
 
+def primary_artist_name(artist_or_metadata):
+    if isinstance(artist_or_metadata, dict):
+        artists = artist_or_metadata.get("artists")
+        if artists:
+            for role in ("primary", "featured"):
+                for artist in artists:
+                    if not isinstance(artist, dict) or artist.get("role") != role:
+                        continue
+                    name = str(artist.get("name") or "").strip()
+                    if name:
+                        return name
+            for artist in artists:
+                if isinstance(artist, dict):
+                    name = str(artist.get("name") or "").strip()
+                    if name:
+                        return name
+        display = str(artist_or_metadata.get("artist_display") or "")
+    else:
+        display = str(artist_or_metadata or "")
+    parts = split_artists(display)
+    return parts[0] if parts else display.strip()
+
+
+def make_version_key(artist_or_metadata, version):
+    primary = primary_artist_name(artist_or_metadata)
+    flags = sorted(set(version.get("flags") or []))
+    return (
+        f"{norm_text(version.get('base_title'))}|{norm_text(primary)}|"
+        f"{version.get('version_type') or 'original'}|{','.join(flags)}"
+    )
+
+
 def _marker_present(text, standalone=False):
     lowered = (text or "").casefold()
     patterns = VERSION_SEGMENT_PATTERNS if standalone else VERSION_PATTERNS
@@ -632,15 +664,18 @@ class CatalogDB:
 
     def active_version_key_exists(self, version_key):
         return self.conn.execute(
-            "SELECT f.id, f.path, r.title FROM files f JOIN recordings r ON r.id=f.recording_id WHERE f.status='active' AND r.version_key=?",
+            """SELECT f.id, f.path, r.title, r.id AS recording_id, r.version_key,
+                      r.version_type, r.version_flags, f.duration, f.sha256, f.quality_label
+               FROM files f JOIN recordings r ON r.id=f.recording_id
+               WHERE f.status='active' AND r.version_key=?""",
             (version_key,),
         ).fetchone()
 
     def record_import(self, meta, version, file_info, confidence):
-        work_artist = meta.get("albumartist") or meta.get("artist_display") or ""
+        work_artist = primary_artist_name(meta)
         work_key = f"{norm_text(version['base_title'])}|{norm_text(work_artist)}"
         flags_json = json.dumps(version["flags"], ensure_ascii=False)
-        version_key = f"{work_key}|{version['version_type']}|{','.join(version['flags'])}"
+        version_key = make_version_key(meta, version)
         stamp = now_iso()
         with self.conn:
             row = self.conn.execute("SELECT id FROM works WHERE work_key=?", (work_key,)).fetchone()
