@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend.db import get_db
 from backend.models import Artist
+from backend.review_api import router as review_router
 from backend.schemas import (
     ArtistListResponse,
     ArtistResponse,
@@ -15,6 +16,7 @@ from backend.schemas import (
 )
 
 router = APIRouter()
+router.include_router(review_router)
 
 
 @router.get(

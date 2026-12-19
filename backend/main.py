@@ -7,6 +7,7 @@ from fastapi.staticfiles import StaticFiles
 from backend.api.v1 import router as v1_router
 from backend.config import Settings
 from backend.db import create_engine_from_settings, create_session_factory
+from backend.errors import register_problem_handlers
 
 
 def _mount_frontend(app: FastAPI, settings: Settings) -> None:
@@ -57,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = session_factory
+    register_problem_handlers(app)
     app.include_router(v1_router, prefix=settings.api_prefix)
     _mount_frontend(app, settings)
     return app
