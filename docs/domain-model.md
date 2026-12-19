@@ -66,7 +66,8 @@ Review transitions happen only through worker execution of a `review.apply` job 
 - `pending_replacement`: validated better file of the same recording/version held in `quarantine/pending-replacement/...` and linked to a quality candidate as `candidate_file_id`; it is not visible in `library` and never becomes active automatically. At most one active `pending_replacement` candidate may exist per quality upgrade, recording and version.
 - `replaced`: former active file replaced by a better version, preserved with `replaced_by_file_id`; when deletion was not explicitly confirmed, its retained physical copy lives under `quarantine/replaced/...` and may later be purged only with explicit confirmation.
 - `missing`: file absent from the volume, `library.reconcile` required.
-- `purged`: former active or retained `replaced` physical copy was explicitly deleted after confirmation, either by `quality.apply` with `delete_old_copy` and confirmation or by `file.purge`; metadata, history and audit are preserved.
+- `purged`: former active file, retained `replaced` physical copy or staged `pending_replacement` candidate was explicitly deleted after confirmation, either by `quality.apply` with `delete_old_copy` and confirmation or by `file.purge`; metadata, history and audit are preserved.
+- Mutable file state exposes `revision`/`ETag`; explicit file commands such as `purge` require the current value via `If-Match`.
 
 File state transitions:
 
@@ -87,7 +88,7 @@ Automatic deletion of unique versions, the old collection or a Lossy file during
 - `failed_terminal`: permanent error or attempts exhausted.
 - `cancelled`: cancelled before execution.
 
-Conflicting jobs cannot run in parallel for the same `review_id`, `sync_item_id`, active file or recording. A retry after failure must check completed state by `sha256` and entity identifiers.
+Conflicting jobs cannot run in parallel for the same `review_id`, `sync_item_id`, `quality_upgrade_id`, pending replacement candidate, active file, recording or version. Replacement `source.fetch`, `quality.scan`, `quality.apply`, `ingest.process` staging and `file.purge` touching the same upgrade/recording/version share this conflict scope. Worker relies on atomic checks and SQLite unique constraints, not only in-memory locks. A retry after failure must check completed state by `sha256` and entity identifiers.
 
 ### Synchronization
 
