@@ -66,6 +66,6 @@ Failures leave either the original source or a complete destination, never a par
 ## Tests
 
 - `worker/test_library_contract.py`: album, compilation and singleton paths, fallbacks, sanitization, traversal rejection, multi-artist paths and replacement path stability.
-- `worker/test_tag_writer.py`: five formats, compilation flag, empty/stale cleanup, MusicBrainz mappings and cover/unrelated tag preservation.
+- `worker/test_tag_writer.py`: all supported formats, compilation flag, empty/stale cleanup, zero dates, MusicBrainz mappings and cover/unrelated tag preservation using real Mutagen round-trips.
 - `worker/test_library_import.py`: tag-before-move, canonical destination, no overwrite, failure safety, cross-device copy cleanup and root escape guard.
 - `worker/test_watch_inbox_metadata.py`, `worker/test_watch_inbox_version_protection.py`: pipeline integration with the in-house importer.
