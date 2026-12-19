@@ -1,6 +1,6 @@
 # Backend Foundation Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Provide a tested FastAPI backend foundation with settings, SQLAlchemy 2 models, Alembic migration baseline, SQLite WAL configuration and typed health/API skeleton for Issue #4.
 
@@ -39,11 +39,11 @@
 **Interfaces:**
 - Produces: `backend.config.Settings` with `database_path`, `database_url`, `sqlite_wal`, `sqlite_busy_timeout_ms`, `app_name`, `environment`, `api_prefix`, `debug` and `Settings.from_env()` behavior through `BaseSettings`.
 
-- [ ] **Step 1: Write failing tests** for defaults, environment overrides, database URL generation and invalid env values.
-- [ ] **Step 2: Run tests and verify failure.**
-- [ ] **Step 3: Implement `pyproject.toml` and `Settings`.**
-- [ ] **Step 4: Run tests and verify they pass.**
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Write failing tests** for defaults, environment overrides, database URL generation and invalid env values.
+- [x] **Step 2: Run tests and verify failure.**
+- [x] **Step 3: Implement `pyproject.toml` and `Settings`.**
+- [x] **Step 4: Run tests and verify they pass.**
+- [x] **Step 5: Commit.**
 
 ### Task 2: Add SQLite engine, WAL configuration and session factory
 
@@ -55,11 +55,11 @@
 - Produces: `create_engine_from_settings(settings)`, `create_session_factory(engine)`, `get_db(request: Request)` dependency and `Base`/engine configuration helpers.
 - SQLite connections set `journal_mode=WAL` when enabled, `busy_timeout` and `foreign_keys=ON`.
 
-- [ ] **Step 1: Write failing tests** for file creation, WAL on/off, busy timeout, foreign keys and session roundtrip against a temporary database.
-- [ ] **Step 2: Run tests and verify failure.**
-- [ ] **Step 3: Implement engine, connection PRAGMA listener and session factory.**
-- [ ] **Step 4: Run tests and verify they pass.**
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Write failing tests** for file creation, WAL on/off, busy timeout, foreign keys and session roundtrip against a temporary database.
+- [x] **Step 2: Run tests and verify failure.**
+- [x] **Step 3: Implement engine, connection PRAGMA listener and session factory.**
+- [x] **Step 4: Run tests and verify they pass.**
+- [x] **Step 5: Commit.**
 
 ### Task 3: Add SQLAlchemy 2 models and Alembic baseline
 
@@ -75,11 +75,11 @@
 - Produces: `backend.models.Base` and baseline `Artist` model mapped to `artists`.
 - Produces Alembic upgrade/downgrade using `alembic.ini` and `backend/migrations`.
 
-- [ ] **Step 1: Write failing tests** for model metadata, Alembic upgrade creating tables and downgrade removing them, and migration config using an isolated DB URL.
-- [ ] **Step 2: Run tests and verify failure.**
-- [ ] **Step 3: Implement models, Alembic environment and baseline revision.**
-- [ ] **Step 4: Run tests and verify they pass.**
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Write failing tests** for model metadata, Alembic upgrade creating tables and downgrade removing them, and migration config using an isolated DB URL.
+- [x] **Step 2: Run tests and verify failure.**
+- [x] **Step 3: Implement models, Alembic environment and baseline revision.**
+- [x] **Step 4: Run tests and verify they pass.**
+- [x] **Step 5: Commit.**
 
 ### Task 4: Add FastAPI app factory and typed API skeleton
 
@@ -96,11 +96,11 @@
 - Health response is typed and returns `503` when database access fails.
 - Artists endpoint returns typed `ArtistListResponse` and supports `limit`/`offset` validation.
 
-- [ ] **Step 1: Write failing API tests** for health, database failure handling, meta, typed artists list and OpenAPI schema.
-- [ ] **Step 2: Run tests and verify failure.**
-- [ ] **Step 3: Implement schemas, router, dependency wiring and app factory with lifespan engine disposal.**
-- [ ] **Step 4: Run tests and verify they pass.**
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Write failing API tests** for health, database failure handling, meta, typed artists list and OpenAPI schema.
+- [x] **Step 2: Run tests and verify failure.**
+- [x] **Step 3: Implement schemas, router, dependency wiring and app factory with lifespan engine disposal.**
+- [x] **Step 4: Run tests and verify they pass.**
+- [x] **Step 5: Commit.**
 
 ### Task 5: Add docs, CI workflow and final verification
 
@@ -109,6 +109,6 @@
 - Create: `.github/workflows/backend.yml`
 - Modify: `docs/superpowers/plans/2026-12-19-backend-foundation.md`
 
-- [ ] **Step 1: Document configuration, migrations, test commands and API skeleton.**
-- [ ] **Step 2: Add CI workflow using Python 3.12, no production credentials, running backend pytest and worker unittest suite.**
-- [ ] **Step 3: Run full tests and checks, update plan checkboxes, commit.**
+- [x] **Step 1: Document configuration, migrations, test commands and API skeleton.**
+- [x] **Step 2: Add CI workflow using Python 3.12, no production credentials, running backend pytest and worker unittest suite.**
+- [x] **Step 3: Run full tests and checks, update plan checkboxes, commit.**
