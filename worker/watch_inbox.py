@@ -22,9 +22,14 @@ from catalog_core import (
     fingerprint_from_raw,
     norm_text,
     quality_info,
-    select_musicbrainz_candidate,
     sha256_file,
     split_artists,
+)
+from metadata_pipeline import (
+    evaluate_musicbrainz_candidates,
+    extract_metadata,
+    manual_override_decision,
+    validate_audio,
 )
 
 INBOX = Path(os.environ.get("MUSIC_INBOX", "/music/inbox"))
@@ -113,36 +118,6 @@ def remove_empty_inbox_dirs():
             pass
 
 
-def ffprobe_metadata(path):
-    result = run([
-        "ffprobe", "-v", "error", "-show_entries",
-        "stream=codec_name,codec_type,bits_per_raw_sample,bits_per_sample,sample_rate,bit_rate:format=duration,bit_rate:format_tags",
-        "-of", "json", str(path),
-    ], timeout=120)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffprobe failed: {result.stderr.strip()[:300]}")
-    data = json.loads(result.stdout)
-    streams = [stream for stream in data.get("streams", []) if stream.get("codec_type") == "audio"]
-    if not streams:
-        raise RuntimeError("audio stream not found")
-    try:
-        duration = float(data.get("format", {}).get("duration", 0))
-    except (TypeError, ValueError):
-        duration = 0
-    if duration <= 0:
-        raise RuntimeError("invalid duration")
-    tags = {str(key).lower(): str(value).strip() for key, value in data.get("format", {}).get("tags", {}).items() if value not in (None, "")}
-    return {"stream": streams[0], "duration": duration, "tags": tags}
-
-
-def validate_audio(path):
-    metadata = ffprobe_metadata(path)
-    result = run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path), "-map", "0:a:0", "-f", "null", "-"])
-    if result.returncode != 0:
-        raise RuntimeError(f"decode failed: {(result.stderr or result.stdout).strip()[:500]}")
-    return metadata
-
-
 def fingerprint_audio(path):
     result = run(["fpcalc", "-raw", "-json", str(path)], timeout=300)
     if result.returncode != 0:
@@ -154,39 +129,6 @@ def fingerprint_audio(path):
     if len(values) < 25:
         raise RuntimeError("fpcalc fingerprint is too short")
     return b"".join(int(value).to_bytes(4, "little", signed=False) for value in values)
-
-
-def parse_filename(path, strip_track_number=True):
-    stem = path.stem.strip()
-    if strip_track_number:
-        stem = re.sub(r"^\d{1,3}\s*[-._)]\s*", "", stem).strip()
-    for separator in (" - ", " \u2013 ", " \u2014 "):
-        if separator in stem:
-            artist, title = stem.split(separator, 1)
-            return artist.strip(), title.strip()
-    return None, stem
-
-
-def extract_metadata(path, tags):
-    parsed_artist, parsed_title = parse_filename(path)
-    artist = tags.get("artist") or tags.get("albumartist") or tags.get("album_artist")
-    title = tags.get("title")
-    if not artist and parsed_artist:
-        artist = parsed_artist
-        title = parsed_title
-    elif not title:
-        title = parsed_title
-    if artist and title:
-        title = re.sub(r"^\s*" + re.escape(artist) + r"\s*[-\u2013\u2014:]\s*", "", title, count=1, flags=re.IGNORECASE).strip()
-    return {
-        "artist_display": artist,
-        "title": title,
-        "albumartist": tags.get("albumartist") or tags.get("album_artist") or None,
-        "album": tags.get("album") or None,
-        "track": tags.get("track") or None,
-        "disc": tags.get("disc") or None,
-        "date": tags.get("date") or tags.get("year") or None,
-    }
 
 
 def make_version_key(artist_display, version):
@@ -489,6 +431,7 @@ def process_file(path, db):
                         details={"existing_file": duplicate["path"], "existing_file_id": duplicate["id"]}, add_review=False)
         return
     override = db.get_override(digest)
+    original_version = classify_version(parsed.get("title") or "")
     if override:
         om = override["metadata"]
         title = str(om.get("title") or title).strip()
@@ -529,8 +472,8 @@ def process_file(path, db):
         else:
             quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details)
         return
-    confidence = "manual_review" if override else "musicbrainz_exact"
     if override:
+        confidence = "manual_review"
         om = override["metadata"]
         artists = [{"name": name, "role": "primary", "musicbrainz_id": None} for name in split_artists(artist)]
         if not artists:
@@ -552,6 +495,12 @@ def process_file(path, db):
             "track": om.get("track"),
             "disc": om.get("disc"),
         }
+        decision = manual_override_decision(
+            parsed,
+            original_version,
+            audio["duration"],
+            om,
+        )
     else:
         try:
             search_artist = (split_artists(artist) or [artist])[0]
@@ -560,26 +509,49 @@ def process_file(path, db):
             log(f"RETRY {path.name}: MusicBrainz unavailable: {error}")
             _seen.pop(str(path), None)
             return
-        selected = select_musicbrainz_candidate(recordings, title, artist, audio["duration"], album=album)
-        if not selected:
+        evaluation = evaluate_musicbrainz_candidates(parsed, version, audio["duration"], recordings)
+        decision = evaluation["decision"]
+        if not evaluation["recording"]:
             quarantine_file(path, "metadata_review", db, sha256=digest, title=title, artist=artist, album=album,
-                            details={"version": version, "musicbrainz_results": len(recordings), "duration": audio["duration"]})
+                            details={
+                                "version": version,
+                                "musicbrainz_results": len(recordings),
+                                "duration": audio["duration"],
+                                "metadata_decision": decision,
+                            })
             return
-        meta = build_meta_from_mb(version["base_title"], title, audio["duration"], selected)
+        meta = build_meta_from_mb(
+            version["base_title"],
+            title,
+            audio["duration"],
+            {"recording": evaluation["recording"], "release": evaluation["release"]},
+        )
         version = classify_version(meta["title"])
+        confidence = decision["confidence"]
     final_version_key = make_version_key(meta["artist_display"], version)
     collision = db.active_version_key_exists(final_version_key)
     if collision:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess stopped: version collision")
         quarantine_file(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
-                        details={"version_key": final_version_key, "existing_file": collision["path"], "existing_title": collision["title"]})
+                        details={
+                            "version_key": final_version_key,
+                            "existing_file": collision["path"],
+                            "existing_title": collision["title"],
+                            "metadata_decision": decision,
+                        })
         return
     final_path, beets_result, added = import_via_beets(path, meta)
     if not final_path:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess import failed")
-        details = {"returncode": beets_result.returncode, "stdout": (beets_result.stdout or "")[-1000:], "stderr": (beets_result.stderr or "")[-1000:], "added": [str(item) for item in added]}
+        details = {
+            "returncode": beets_result.returncode,
+            "stdout": (beets_result.stdout or "")[-1000:],
+            "stderr": (beets_result.stderr or "")[-1000:],
+            "added": [str(item) for item in added],
+            "metadata_decision": decision,
+        }
         if path.exists():
             quarantine_file(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details)
         elif added:
@@ -612,7 +584,7 @@ def process_file(path, db):
         db.mark_override_applied(digest, ids["file_id"])
         db.set_review_status(override["review_id"], "resolved", f"imported manually as {relative_library_path}")
     outcome = "imported_manual" if override else "imported"
-    db.add_history(path.relative_to(INBOX).as_posix(), None, digest, outcome, recording_id=ids["recording_id"], file_id=ids["file_id"], note=json.dumps({"library_path": relative_library_path, "mb_recording_id": meta.get("mb_recording_id"), "confidence": confidence}, ensure_ascii=False))
+    db.add_history(path.relative_to(INBOX).as_posix(), None, digest, outcome, recording_id=ids["recording_id"], file_id=ids["file_id"], note=json.dumps({"library_path": relative_library_path, "mb_recording_id": meta.get("mb_recording_id"), "confidence": confidence, "metadata_decision": decision}, ensure_ascii=False))
     log(f"IMPORTED {relative_library_path} as {meta['artist_display']} - {meta['title']} [{version['version_type']}]")
 
 

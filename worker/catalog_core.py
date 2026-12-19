@@ -188,7 +188,7 @@ def compare_fingerprints(left, right, max_offset=160, coarse_step=4):
     }
 
 
-def _release_allowed(release):
+def release_allowed(release):
     group = release.get("release-group") or {}
     secondary = [str(value).casefold() for value in group.get("secondary-types") or []]
     if "compilation" in secondary or "live" in secondary:
@@ -196,7 +196,7 @@ def _release_allowed(release):
     return str(group.get("primary-type") or "").casefold() in {"single", "ep", "album"}
 
 
-def _release_sort_key(release):
+def release_sort_key(release):
     group = release.get("release-group") or {}
     primary = str(group.get("primary-type") or "").casefold()
     secondary = [str(value).casefold() for value in group.get("secondary-types") or []]
@@ -206,12 +206,12 @@ def _release_sort_key(release):
     return (soundtrack_rank, type_rank, date)
 
 
-def _strip_title_qualifiers(text):
+def strip_title_qualifiers(text):
     stripped = re.sub(r"\s*[\(\[\{][^)\]\}]*[\)\]\}]", " ", text or "")
     return " ".join(stripped.split()).strip(" -")
 
 
-def _album_matches(local_album, release_title):
+def album_matches(local_album, release_title):
     left = norm_text(local_album)
     right = norm_text(release_title)
     if not left or not right:
@@ -225,13 +225,13 @@ def select_musicbrainz_candidate(recordings, title, artist, duration, album=None
     matches = []
     for recording in recordings or []:
         rec_title = recording.get("title") or ""
-        releases = [release for release in recording.get("releases") or [] if _release_allowed(release) and release.get("id") and release.get("title")]
+        releases = [release for release in recording.get("releases") or [] if release_allowed(release) and release.get("id") and release.get("title")]
         exact_title = norm_text(rec_title) == normalized_title
         qualifier_title = (
             not exact_title
-            and norm_text(_strip_title_qualifiers(rec_title)) == norm_text(_strip_title_qualifiers(title))
+            and norm_text(strip_title_qualifiers(rec_title)) == norm_text(strip_title_qualifiers(title))
         )
-        matching_album_releases = [release for release in releases if _album_matches(album, release.get("title"))]
+        matching_album_releases = [release for release in releases if album_matches(album, release.get("title"))]
         if not (exact_title or (qualifier_title and matching_album_releases)):
             continue
         credit_names = []
@@ -256,7 +256,7 @@ def select_musicbrainz_candidate(recordings, title, artist, duration, album=None
     recording, releases, matching_album_releases = next(iter(unique.values()))
     preferred = matching_album_releases if album else releases
     release_pool = preferred or releases
-    release = sorted(release_pool, key=_release_sort_key)[0] if release_pool else None
+    release = sorted(release_pool, key=release_sort_key)[0] if release_pool else None
     return {"recording": recording, "release": release}
 
 
