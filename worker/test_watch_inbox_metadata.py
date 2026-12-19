@@ -323,19 +323,32 @@ class WatchInboxMetadataTests(unittest.TestCase):
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
 
     def test_exact_duplicate_quarantines_without_review(self):
-        self._seed_existing_file(self.digest)
+        existing = self._seed_existing_file(self.digest)
         self._patch("import_via_beets", side_effect=AssertionError("duplicate must not import"))
 
         self._process()
 
-        self.assertTrue((self.quarantine / "duplicate_exact" / self.path.name).is_file())
+        quarantined = self.quarantine / "duplicate_exact" / self.path.name
+        self.assertTrue(quarantined.is_file())
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 0)
         history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual(history["outcome"], "duplicate_exact")
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        check = self.db.conn.execute("SELECT * FROM duplicate_checks ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(check["decision"], "duplicate_exact")
+        self.assertEqual(check["reason"], "same_sha256")
+        self.assertEqual(check["source"], "import")
+        self.assertEqual(check["matched_file_id"], existing["file_id"])
+        self.assertEqual(check["incoming_sha256"], self.digest)
+        self.assertIsNone(check["similarity"])
+        self.assertIsNone(check["coverage"])
+        self.assertIsNone(check["offset_frames"])
+        self.assertIn("check_id", json.loads(check["details_json"]))
+        report = json.loads(quarantined.with_name(quarantined.name + ".reason.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["details"]["duplicate_check"]["decision"], "duplicate_exact")
 
     def test_acoustic_duplicate_quarantines_without_review(self):
-        self._seed_existing_file("b" * 64)
+        existing = self._seed_existing_file("b" * 64)
         self._patch("import_via_beets", side_effect=AssertionError("duplicate must not import"))
 
         self._process()
@@ -345,6 +358,16 @@ class WatchInboxMetadataTests(unittest.TestCase):
         history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual(history["outcome"], "duplicate_acoustic")
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
+        check = self.db.conn.execute("SELECT * FROM duplicate_checks ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(check["decision"], "duplicate_acoustic")
+        self.assertEqual(check["reason"], "same_version_duplicate")
+        self.assertEqual(check["source"], "import")
+        self.assertEqual(check["matched_file_id"], existing["file_id"])
+        self.assertEqual(check["incoming_sha256"], self.digest)
+        self.assertEqual(check["similarity"], 1.0)
+        self.assertEqual(check["coverage"], 1.0)
+        self.assertEqual(check["offset_frames"], 0)
+        self.assertEqual(check["same_version"], 1)
 
 
 if __name__ == "__main__":

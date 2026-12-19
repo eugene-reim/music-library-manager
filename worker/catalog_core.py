@@ -6,8 +6,9 @@ import unicodedata
 from datetime import datetime, timezone
 
 import numpy as np
+from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -261,48 +262,6 @@ def fingerprint_from_raw(raw):
     return np.frombuffer(raw, dtype="<u4")
 
 
-def compare_fingerprints(left, right, max_offset=160, coarse_step=4):
-    if len(left) == 0 or len(right) == 0:
-        return None
-    if min(len(left), len(right)) / max(len(left), len(right)) < 0.64:
-        return None
-    best = None
-    for offset in range(-max_offset, max_offset + 1, coarse_step):
-        start = max(0, -offset)
-        end = min(len(left), len(right) - offset)
-        length = end - start
-        if length < max(100, 0.65 * min(len(left), len(right))):
-            continue
-        similarity = 1.0 - float(np.bitwise_count(left[start:end:5] ^ right[start + offset:end + offset:5]).mean()) / 32.0
-        candidate = (similarity, -abs(offset))
-        if best is None or candidate > best[0]:
-            best = (candidate, offset)
-    if best is None or best[0][0] < 0.72:
-        return None
-    coarse_offset = best[1]
-    final = None
-    for offset in range(coarse_offset - coarse_step, coarse_offset + coarse_step + 1):
-        start = max(0, -offset)
-        end = min(len(left), len(right) - offset)
-        length = end - start
-        if length < max(100, 0.65 * min(len(left), len(right))):
-            continue
-        similarity = 1.0 - float(np.bitwise_count(left[start:end] ^ right[start + offset:end + offset]).mean()) / 32.0
-        coverage = length / max(len(left), len(right))
-        score = similarity - 0.075 * (1.0 - coverage)
-        if final is None or score > final[0]:
-            final = (score, similarity, coverage, offset, length)
-    if final is None:
-        return None
-    return {
-        "score": final[0],
-        "similarity": final[1],
-        "coverage": final[2],
-        "offset_frames": final[3],
-        "overlap_frames": final[4],
-    }
-
-
 def release_allowed(release):
     group = release.get("release-group") or {}
     secondary = [str(value).casefold() for value in group.get("secondary-types") or []]
@@ -516,6 +475,45 @@ CREATE TABLE IF NOT EXISTS manual_overrides (
     applied_at TEXT,
     applied_file_id INTEGER
 );
+CREATE TABLE IF NOT EXISTS duplicate_checks (
+    id INTEGER PRIMARY KEY,
+    checked_at TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (
+        decision IN (
+            'duplicate_exact',
+            'duplicate_acoustic',
+            'review_similar_version',
+            'review_possible_duplicate',
+            'no_match'
+        )
+    ),
+    reason TEXT,
+    source TEXT NOT NULL DEFAULT 'import' CHECK (
+        source IN ('import', 'recompute', 'upgrade', 'migration')
+    ),
+    incoming_sha256 TEXT,
+    incoming_path TEXT,
+    incoming_version_key TEXT,
+    matched_file_id INTEGER REFERENCES files(id),
+    matched_recording_id INTEGER REFERENCES recordings(id),
+    similarity REAL,
+    coverage REAL,
+    offset_frames INTEGER,
+    overlap_frames INTEGER,
+    score REAL,
+    same_version INTEGER NOT NULL DEFAULT 0,
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_incoming_sha
+    ON duplicate_checks(incoming_sha256);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_matched_file
+    ON duplicate_checks(matched_file_id);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_decision
+    ON duplicate_checks(decision);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_source
+    ON duplicate_checks(source);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_checked_at
+    ON duplicate_checks(checked_at);
 """
 
 YANDEX_PLAYLIST_SCHEMA = """

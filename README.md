@@ -2,7 +2,7 @@
 
 A local assistant service for a home music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-Status: foundation stage. The repository contains the current catalog worker with tested metadata validation, MusicBrainz confidence decisions, English/Russian version classification and protected variant review, the standalone Yandex Music playlist monitor, the initial `backend` package with FastAPI/SQLAlchemy/Alembic skeleton and catalog schema v2 migration, the initial SvelteKit `frontend` package, a single-container runtime image with a Compose fragment for the existing `media` project, CI with Python/frontend checks and secret scanning, and documentation for the target product. Full product screens and the target API are not implemented yet.
+Status: foundation stage. The repository contains the current catalog worker with tested metadata validation, MusicBrainz confidence decisions, English/Russian version classification, protected variant review and configurable duplicate detection/recomputation, the standalone Yandex Music playlist monitor, the initial `backend` package with FastAPI/SQLAlchemy/Alembic skeleton and catalog schema migrations, the initial SvelteKit `frontend` package, a single-container runtime image with a Compose fragment for the existing `media` project, CI with Python/frontend checks and secret scanning, and documentation for the target product. Full product screens and the target API are not implemented yet.
 
 ## What the product should do
 
@@ -63,6 +63,7 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/catalog-migration.md](docs/catalog-migration.md)
 - [docs/ci.md](docs/ci.md)
 - [docs/deployment.md](docs/deployment.md)
+- [docs/duplicate-service.md](docs/duplicate-service.md)
 - [docs/metadata-pipeline.md](docs/metadata-pipeline.md)
 - [docs/version-protection.md](docs/version-protection.md)
 - [docs/github-workflow.md](docs/github-workflow.md)

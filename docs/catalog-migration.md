@@ -1,6 +1,6 @@
 # Catalog schema v2 migration
 
-Alembic revision `0002_catalog_v2` (after `0001_initial`) extends the existing worker catalog schema with the target domain entities while preserving existing worker tables, columns and data.
+Alembic revisions `0002_catalog_v2` and `0003_duplicate_checks` extend the existing worker catalog schema with the target domain entities and persisted duplicate check results while preserving existing worker tables, columns and data. `0003_duplicate_checks` adds only the `duplicate_checks` table and its indexes; see `docs/duplicate-service.md` for its fields and use.
 
 ## What the migration adds
 
@@ -69,7 +69,7 @@ sqlite3 /path/to/catalog.sqlite3 "
 
 Expected:
 
-- `alembic_version.version_num` is `0002_catalog_v2`.
+- `alembic_version.version_num` is `0003_duplicate_checks`.
 - Both unique indexes are present.
 - Old counts for artists, files, reviews, quality upgrades, history and manual overrides match the pre-migration backup.
 - `sync_run` and `sync_item` contain the mapped legacy runs and items; old `yandex_*` tables and row counts are unchanged.
@@ -93,6 +93,7 @@ MLM_DATABASE_PATH=/path/to/copy.sqlite3 alembic downgrade 0001_initial
 
 Downgrade behavior:
 
+- Revision `0003_duplicate_checks` drops the `duplicate_checks` table when downgrading to `0002_catalog_v2` or lower.
 - On a fresh or backend-only catalog without `schema_meta`, revision `0002_catalog_v2` tables are dropped, returning to the `0001_initial` artists baseline.
 - On an existing worker catalog with `schema_meta`, added tables, indexes and columns are removed and `sources` returns to its old file-only shape while old data stays intact.
 - Downgrade refuses before changing the schema if any `sources` row has no `file_id`, because that data cannot fit the old schema. Use the backup restore path in that case.

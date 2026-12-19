@@ -18,13 +18,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog_core import (
     CatalogDB,
     classify_version,
-    compare_fingerprints,
     fingerprint_from_raw,
     make_version_key,
     norm_text,
     quality_info,
     sha256_file,
     split_artists,
+)
+from duplicate_service import (
+    DuplicateConfig,
+    evaluate_duplicate,
+    exact_duplicate_result,
+    recompute_duplicates,
+    record_duplicate_result,
 )
 from metadata_pipeline import (
     evaluate_musicbrainz_candidates,
@@ -442,7 +448,7 @@ def seed_library(db):
             log(f"SEED ERROR {relative}: {type(error).__name__}: {error}")
 
 
-def process_file(path, db):
+def process_file(path, db, duplicate_config=None):
     try:
         audio = validate_audio(path)
     except Exception as error:
@@ -461,10 +467,27 @@ def process_file(path, db):
     except Exception as error:
         quarantine_file(path, "read_failed", db, title=title, artist=artist, album=album, details={"error": str(error)})
         return
-    duplicate = db.find_exact_duplicate(digest)
-    if duplicate:
+    incoming_version = classify_version(title)
+    incoming_candidate = _incoming_version_candidate(
+        title,
+        artist,
+        album,
+        incoming_version,
+        make_version_key(artist, incoming_version),
+        audio["duration"],
+        digest,
+        path,
+    )
+    duplicate_result = exact_duplicate_result(db, digest, incoming_candidate)
+    if duplicate_result:
+        record_duplicate_result(db, duplicate_result, source="import")
+        duplicate = duplicate_result["matched_file"]
         quarantine_file(path, "duplicate_exact", db, sha256=digest, title=title, artist=artist, album=album,
-                        details={"existing_file": duplicate["path"], "existing_file_id": duplicate["id"]}, add_review=False)
+                        details={
+                            "existing_file": duplicate["path"],
+                            "existing_file_id": duplicate["file_id"],
+                            "duplicate_check": duplicate_result,
+                        }, add_review=False)
         return
     override = db.get_override(digest)
     original_version = classify_version(parsed.get("title") or "")
@@ -490,44 +513,52 @@ def process_file(path, db):
         quarantine_file(path, "fingerprint_failed", db, sha256=digest, title=title, artist=artist, album=album, details={"error": str(error)})
         return
     new_array = fingerprint_from_raw(raw_fp)
-    best = None
-    for existing in db.active_fingerprints():
-        comparison = compare_fingerprints(new_array, existing["array"])
-        if comparison and (best is None or comparison["score"] > best["score"]):
-            best = {
-                **comparison,
-                **{
-                    key: existing[key]
-                    for key in (
-                        "id",
-                        "path",
-                        "version_key",
-                        "title",
-                        "recording_id",
-                        "version_type",
-                        "version_flags",
-                        "duration",
-                        "sha256",
-                        "quality_label",
-                    )
-                },
-            }
-    if best and best["similarity"] >= 0.80 and (
-        norm_text(title) == norm_text(best["title"]) or best["version_key"] == version_key or best["similarity"] >= 0.90
-    ):
+    incoming_candidate = _incoming_version_candidate(
+        title, artist, album, version, version_key, audio["duration"], digest, path
+    )
+    duplicate_result = evaluate_duplicate(
+        db,
+        new_array,
+        version_key,
+        title,
+        incoming_candidate,
+        config=duplicate_config or DuplicateConfig.from_env(),
+    )
+    if duplicate_result["decision"] != "no_match":
+        record_duplicate_result(db, duplicate_result, source="import")
+        matched = duplicate_result["matched_file"]
+        existing_candidate = {
+            "file_id": matched.get("file_id"),
+            "recording_id": matched.get("recording_id"),
+            "path": matched.get("path"),
+            "title": matched.get("title"),
+            "version_key": matched.get("version_key"),
+            "version_type": matched.get("version_type"),
+            "version_flags": matched.get("version_flags") or [],
+            "duration": matched.get("duration"),
+            "sha256": matched.get("sha256"),
+            "quality_label": matched.get("quality_label"),
+        }
         details = {
-            "match": best,
+            "match": {
+                **existing_candidate,
+                "similarity": duplicate_result["similarity"],
+                "coverage": duplicate_result["coverage"],
+                "offset_frames": duplicate_result["offset_frames"],
+                "overlap_frames": duplicate_result["overlap_frames"],
+                "score": duplicate_result["score"],
+            },
             "version_key": version_key,
-            "existing": _existing_version_candidate(best),
-            "incoming": _incoming_version_candidate(
-                title, artist, album, version, version_key, audio["duration"], digest, path
-            ),
+            "existing": existing_candidate,
+            "incoming": incoming_candidate,
+            "duplicate_check": duplicate_result,
         }
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
-        if best["similarity"] >= 0.90 and best["coverage"] >= 0.95 and best["version_key"] == version_key:
+        decision = duplicate_result["decision"]
+        if decision == "duplicate_acoustic":
             quarantine_file(path, "duplicate_acoustic", db, sha256=digest, title=title, artist=artist, album=album, details=details, add_review=False)
-        elif best["similarity"] >= 0.90 and best["coverage"] >= 0.95:
+        elif decision == "review_similar_version":
             quarantine_file(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details)
         else:
             quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details)
@@ -669,12 +700,33 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed-only", action="store_true")
     parser.add_argument("--list-review", action="store_true")
+    parser.add_argument("--recompute-duplicates", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        duplicate_config = DuplicateConfig.from_env()
+    except ValueError as error:
+        print(f"error: invalid duplicate configuration: {error}", file=sys.stderr)
+        return 2
     for directory in (INBOX, LIBRARY, QUARANTINE, DATABASE_DIR, CONFIG_DIR):
         directory.mkdir(parents=True, exist_ok=True)
     db = CatalogDB(DATABASE_DIR / "catalog.sqlite3")
     if args.list_review:
         list_review(db)
+        db.close()
+        return 0
+    if args.recompute_duplicates:
+        lock = (CONFIG_DIR / "catalog-worker.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another catalog worker is already running")
+            db.close()
+            return 1
+        try:
+            results = recompute_duplicates(db, config=duplicate_config)
+        finally:
+            lock.close()
+        print(json.dumps(results, ensure_ascii=False, indent=2))
         db.close()
         return 0
     lock = (CONFIG_DIR / "catalog-worker.lock").open("w")
@@ -695,7 +747,7 @@ def main(argv=None):
             for path in ready_files():
                 if path.exists():
                     try:
-                        process_file(path, db)
+                        process_file(path, db, duplicate_config)
                     except Exception as error:
                         log(f"ERROR processing {path}: {type(error).__name__}: {error}")
                         if path.exists():
