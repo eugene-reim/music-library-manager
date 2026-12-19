@@ -107,6 +107,8 @@ INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_jobs_type_status ON jobs(type, status)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_review ON jobs(review_id)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_review_apply ON jobs(review_id) "
+    "WHERE type='review.apply' AND status IN ('queued', 'running')",
     "CREATE INDEX IF NOT EXISTS idx_job_attempts_job ON job_attempts(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_idempotency_job ON idempotency_keys(job_id)",

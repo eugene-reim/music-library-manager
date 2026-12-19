@@ -551,6 +551,8 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_type_status ON jobs(type, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_review ON jobs(review_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_review_apply ON jobs(review_id)
+    WHERE type='review.apply' AND status IN ('queued', 'running');
 CREATE TABLE IF NOT EXISTS job_attempts (
     id INTEGER PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,

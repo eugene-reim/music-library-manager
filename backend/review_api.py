@@ -28,6 +28,20 @@ def _now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _logical_path(value, volume):
+    if not value:
+        return value
+    raw = str(value).replace("\\", "/")
+    if raw.startswith(("inbox/", "library/", "quarantine/")):
+        return raw
+    parts = [part for part in raw.split("/") if part]
+    for index, part in enumerate(parts):
+        if part in {"inbox", "library", "quarantine"}:
+            return "/".join(parts[index:])
+    name = parts[-1] if parts else raw
+    return f"{volume}/{name}"
+
+
 def _review_dict(row):
     item = dict(row)
     raw_details = item.pop("details_json", "{}")
@@ -36,6 +50,8 @@ def _review_dict(row):
     except (TypeError, ValueError):
         item["details"] = {}
     item["revision"] = int(item.get("revision") or 1)
+    item["inbox_path"] = _logical_path(item.get("inbox_path"), "inbox")
+    item["quarantined_path"] = _logical_path(item.get("quarantined_path"), "quarantine")
     return item
 
 
@@ -82,7 +98,7 @@ def _replay_idempotent(row, body_hash, request, status_code):
             instance=request.url.path,
             request_id=request_id_for(request),
         )
-    return JSONResponse(status_code=status_code, content=json.loads(row["response_json"]))
+    return JSONResponse(status_code=int(row["response_status"] or status_code), content=json.loads(row["response_json"]))
 
 
 def _insert_audit(db, *, action, entity_id, request_id, job_id, outcome="accepted", details=None, occurred_at=None):
@@ -111,6 +127,7 @@ def list_reviews(
     status: str | None = Query(default=None),
     reason: str | None = Query(default=None),
     artist: str | None = Query(default=None),
+    date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
@@ -126,6 +143,9 @@ def list_reviews(
     if artist:
         clauses.append("artist LIKE :artist")
         params["artist"] = f"%{artist}%"
+    if date:
+        clauses.append("substr(created_at, 1, 10) = :date")
+        params["date"] = date
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     total = db.execute(text(f"SELECT COUNT(*) FROM review_queue{where}"), params).scalar_one()
     params["limit"] = limit
@@ -242,7 +262,7 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
             instance=request.url.path,
             request_id=request_id,
         )
-    allowed_statuses = {"pending"} if action in {"approve", "requeue"} else {"pending", "failed"}
+    allowed_statuses = {"pending", "failed"}
     if review["status"] not in allowed_statuses:
         return problem_response(
             status=409,
@@ -339,7 +359,33 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
         existing_idempotency = _idempotency_lookup(db, idempotency_key, "POST", request.url.path)
         if existing_idempotency is not None:
             return _replay_idempotent(existing_idempotency, body_hash, request, 202)
-        raise
+        active_job = db.execute(
+            text(
+                "SELECT id FROM jobs WHERE type='review.apply' AND review_id=:id "
+                "AND status IN ('queued', 'running') ORDER BY created_at DESC, id DESC LIMIT 1"
+            ),
+            {"id": review_id},
+        ).mappings().first()
+        if active_job is not None:
+            return problem_response(
+                status=409,
+                code="review_job_active",
+                title="Review decision already queued",
+                detail=(
+                    f"Job {active_job['id']} is already queued or running for this review. "
+                    "Wait for it to finish before sending another decision."
+                ),
+                instance=request.url.path,
+                request_id=request_id,
+            )
+        return problem_response(
+            status=500,
+            code="internal_error",
+            title="Internal server error",
+            detail="The command could not be stored. Retry with a new Idempotency-Key after checking the service.",
+            instance=request.url.path,
+            request_id=request_id,
+        )
     return JSONResponse(status_code=202, content=response_data)
 
 

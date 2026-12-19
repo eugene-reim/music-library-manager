@@ -22,41 +22,88 @@ def _after(seconds, base=None):
     return (moment + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
 
+def _safe_json(raw, default):
+    if raw is None or raw == "":
+        return default
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
 def _job_dict(row):
     item = dict(row)
-    item["payload"] = json.loads(item.pop("payload_json", "{}") or "{}")
-    result_raw = item.pop("result_json", None)
-    item["result"] = json.loads(result_raw) if result_raw else None
+    item["payload"] = _safe_json(item.pop("payload_json", "{}"), {})
+    item["result"] = _safe_json(item.pop("result_json", None), {})
     return item
 
 
-def _unique_destination(inbox_dir, source):
+def _logical_path(value, default_volume):
+    if not value:
+        return f"{default_volume}/"
+    raw = str(value).replace("\\", "/")
+    if raw.startswith(("inbox/", "library/", "quarantine/")):
+        return raw
+    parts = [part for part in raw.split("/") if part]
+    for index, part in enumerate(parts):
+        if part in {"inbox", "library", "quarantine"}:
+            return "/".join(parts[index:])
+    name = parts[-1] if parts else "file"
+    return f"{default_volume}/{name}"
+
+
+def _unique_destination(inbox_dir, source, review_id, job_id):
     inbox_dir.mkdir(parents=True, exist_ok=True)
     destination = inbox_dir / source.name
     if not destination.exists():
         return destination
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    index = 1
-    destination = inbox_dir / f"{source.stem}.{stamp}{source.suffix}"
-    while destination.exists():
-        destination = inbox_dir / f"{source.stem}.{stamp}-{index}{source.suffix}"
+    destination = inbox_dir / f"{source.stem}.review-{review_id}-{job_id[-8:]}{source.suffix}"
+    if not destination.exists():
+        return destination
+    index = 2
+    while True:
+        candidate = inbox_dir / f"{source.stem}.review-{review_id}-{job_id[-8:]}-{index}{source.suffix}"
+        if not candidate.exists():
+            return candidate
         index += 1
-    return destination
 
 
 def _safe_move(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.replace(source, destination)
+        os.link(source, destination)
+        try:
+            source.unlink()
+        except Exception:
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+            raise
         return
     except OSError as error:
-        if error.errno != errno.EXDEV:
+        if error.errno == errno.EEXIST:
+            raise
+        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
             raise
     temporary = destination.parent / f".{destination.name}.tmp-{uuid4().hex}"
     try:
-        shutil.copy2(source, temporary)
-        os.replace(temporary, destination)
-        source.unlink()
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+            shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.link(temporary, destination)
+        temporary.unlink()
+        try:
+            source.unlink()
+        except Exception:
+            try:
+                destination.unlink()
+            except OSError:
+                pass
+            raise
     except Exception:
         if temporary.exists():
             temporary.unlink()
@@ -67,6 +114,34 @@ def _begin_immediate(db):
     if db.conn.in_transaction:
         db.conn.commit()
     db.conn.execute("BEGIN IMMEDIATE")
+
+
+def _finish_job_success(db, job_id, now, result, worker_id, action, review_id, audit_details):
+    db.conn.execute(
+        "UPDATE jobs SET status='succeeded', result_json=?, finished_at=?, updated_at=?, "
+        "lease_until=NULL WHERE id=?",
+        (json.dumps(result, ensure_ascii=False), now, now, job_id),
+    )
+    attempt = db.conn.execute(
+        "SELECT id FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    if attempt is not None:
+        db.conn.execute(
+            "UPDATE job_attempts SET status='succeeded', finished_at=? WHERE id=?",
+            (now, attempt["id"]),
+        )
+    db.conn.execute(
+        "INSERT INTO job_events(job_id, event, from_status, to_status, details_json, created_at) "
+        "VALUES(?, 'completed', 'running', 'succeeded', ?, ?)",
+        (job_id, json.dumps(result, ensure_ascii=False), now),
+    )
+    db.conn.execute(
+        "INSERT INTO audit_events(occurred_at, actor_type, actor_id, action, entity_type, entity_id, "
+        "request_id, job_id, outcome, safe_details_json) VALUES(?, 'worker', ?, ?, 'review', ?, NULL, ?, "
+        "'succeeded', ?)",
+        (now, worker_id, f"review.{action}", str(review_id), job_id, json.dumps(audit_details, ensure_ascii=False)),
+    )
 
 
 def _fail_job(db, job_id, worker_id, error_code, error_summary, action="review.apply", review_id=None):
@@ -81,7 +156,7 @@ def _fail_job(db, job_id, worker_id, error_code, error_summary, action="review.a
         from_status = job["status"]
         db.conn.execute(
             "UPDATE jobs SET status='failed_terminal', error_code=?, error_summary=?, "
-            "finished_at=?, updated_at=? WHERE id=?",
+            "finished_at=?, updated_at=?, lease_until=NULL WHERE id=?",
             (error_code, error_summary, now, now, job_id),
         )
         attempt = db.conn.execute(
@@ -99,17 +174,50 @@ def _fail_job(db, job_id, worker_id, error_code, error_summary, action="review.a
             "VALUES(?, 'failed', ?, 'failed_terminal', ?, ?)",
             (job_id, from_status, notes, now),
         )
+        audit_action = f"review.{action}" if action in {"approve", "reject", "requeue"} else action
         db.conn.execute(
             "INSERT INTO audit_events(occurred_at, actor_type, actor_id, action, entity_type, entity_id, "
             "request_id, job_id, outcome, safe_details_json) VALUES(?, 'worker', ?, ?, 'review', ?, NULL, ?, "
             "'failed', ?)",
-            (now, worker_id, action, str(review_id) if review_id is not None else job["entity_id"], job_id, notes),
+            (now, worker_id, audit_action, str(review_id) if review_id is not None else job["entity_id"], job_id, notes),
         )
         db.conn.commit()
     except Exception:
         db.conn.rollback()
         raise
     return {"job_id": job_id, "status": "failed_terminal", "error_code": error_code, "error_summary": error_summary}
+
+
+def _fail_claimed_review(db, job_id, worker_id, review_id, action, error_code, error_summary):
+    now = now_iso()
+    try:
+        _begin_immediate(db)
+        review_row = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+        review = dict(review_row) if review_row is not None else None
+        if review is not None and review["status"] in ("pending", "queued"):
+            revision = int(review["revision"]) + 1
+            db.conn.execute(
+                "UPDATE review_queue SET status='failed', revision=?, resolution_note=? WHERE id=? AND revision=?",
+                (revision, error_summary, review_id, review["revision"]),
+            )
+            db.conn.execute(
+                "INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, recording_id, "
+                "file_id, review_id, note, created_at) VALUES(?,?,?,?,NULL,NULL,?,?,?)",
+                (
+                    review.get("inbox_path"),
+                    _logical_path(review.get("quarantined_path"), "quarantine"),
+                    review.get("sha256"),
+                    "review_failed",
+                    review_id,
+                    json.dumps({"error_code": error_code, "error_summary": error_summary}, ensure_ascii=False),
+                    now,
+                ),
+            )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+    return _fail_job(db, job_id, worker_id, error_code, error_summary, action, review_id)
 
 
 def claim_review_job(db, worker_id="worker-1", lease_seconds=300, now=None):
@@ -160,8 +268,155 @@ def _resolve_source(review, quarantine_dir):
     candidate = quarantine_dir / raw
     if candidate.exists():
         return candidate
-    alternative = quarantine_dir / raw.name
-    return alternative if alternative.exists() else candidate
+    return quarantine_dir / raw.name
+
+
+def _validate_payload(payload):
+    action = payload.get("action")
+    review_id = payload.get("review_id")
+    expected_revision = payload.get("expected_revision")
+    if action not in {"approve", "reject", "requeue"} or not isinstance(review_id, int):
+        return None, None, None, "Job payload is missing a valid action or review_id."
+    try:
+        expected_revision = int(expected_revision)
+    except (TypeError, ValueError):
+        return None, None, None, "Job payload expected_revision must be a positive integer."
+    if expected_revision <= 0:
+        return None, None, None, "Job payload expected_revision must be a positive integer."
+    metadata = payload.get("metadata") if action == "approve" else None
+    if action == "approve":
+        if not isinstance(metadata, dict) or not str(metadata.get("artist") or "").strip() or not str(metadata.get("title") or "").strip():
+            return None, None, None, "Approval metadata requires artist and title."
+    if action == "reject" and not str(payload.get("note") or "").strip():
+        return None, None, None, "Rejection requires a non-empty note."
+    return action, review_id, expected_revision, None
+
+
+def _finalize_reject(db, job_id, worker_id, review, payload, now):
+    note = str(payload.get("note")).strip()
+    revision = int(review["revision"]) + 1
+    cursor = db.conn.execute(
+        "UPDATE review_queue SET status='rejected', revision=?, resolution_note=?, resolved_at=? "
+        "WHERE id=? AND revision=? AND status=?",
+        (revision, note, now, review["id"], review["revision"], review["status"]),
+    )
+    if cursor.rowcount != 1:
+        raise RuntimeError("review state changed")
+    db.conn.execute(
+        "INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, recording_id, "
+        "file_id, review_id, note, created_at) VALUES(?,?,?,?,NULL,NULL,?,?,?)",
+        (
+            _logical_path(review.get("inbox_path"), "inbox"),
+            _logical_path(review.get("quarantined_path"), "quarantine"),
+            review.get("sha256"),
+            "review_rejected",
+            review["id"],
+            note,
+            now,
+        ),
+    )
+    result = {"review_id": review["id"], "action": "reject", "status": "rejected", "revision": revision, "inbox_path": None}
+    _finish_job_success(
+        db, job_id, now, result, worker_id, "reject", review["id"],
+        {"action": "reject", "review_id": review["id"], "revision": revision, "review_status": "rejected"},
+    )
+    return result
+
+
+def _finalize_move_result(db, job_id, worker_id, review, action, metadata, destination_name, revision, now):
+    if action == "approve":
+        digest = review.get("sha256")
+        source = _resolve_source(review, DEFAULT_QUARANTINE)
+        if not digest and source.is_file():
+            digest = sha256_file(source)
+        db.conn.execute(
+            "INSERT INTO manual_overrides(sha256, review_id, metadata_json, created_at, applied_at, applied_file_id) "
+            "VALUES(?,?,?,?,NULL,NULL) ON CONFLICT(sha256) DO UPDATE SET "
+            "review_id=excluded.review_id, metadata_json=excluded.metadata_json, "
+            "created_at=excluded.created_at, applied_at=NULL, applied_file_id=NULL",
+            (digest, review["id"], json.dumps(metadata, ensure_ascii=False), now),
+        )
+        resolution_note = f"metadata approved; inbox/{destination_name}"
+        outcome = "review_approved"
+    else:
+        digest = review.get("sha256")
+        db.conn.execute("DELETE FROM manual_overrides WHERE sha256=?", (digest,))
+        resolution_note = f"requeued for automatic processing; inbox/{destination_name}"
+        outcome = "review_requeued_auto"
+    db.conn.execute(
+        "UPDATE review_queue SET status='queued', revision=?, resolution_note=? WHERE id=? AND revision=?",
+        (revision, resolution_note, review["id"], review["revision"]),
+    )
+    history_note = metadata if action == "approve" else "requeued for automatic matching"
+    db.conn.execute(
+        "INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, recording_id, "
+        "file_id, review_id, note, created_at) VALUES(?,?,?,?,NULL,NULL,?,?,?)",
+        (
+            f"inbox/{destination_name}",
+            _logical_path(review.get("quarantined_path"), "quarantine"),
+            digest,
+            outcome,
+            review["id"],
+            json.dumps(history_note, ensure_ascii=False) if isinstance(history_note, dict) else str(history_note),
+            now,
+        ),
+    )
+    ingest_id = f"job_{uuid4().hex}"
+    db.conn.execute(
+        "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
+        "created_at, updated_at) VALUES(?, 'ingest.process', 'queued', ?, ?, 'inbox', ?, ?, ?)",
+        (
+            ingest_id,
+            json.dumps({"review_id": review["id"], "inbox_path": f"inbox/{destination_name}", "source": "review.apply"}, ensure_ascii=False),
+            review["id"],
+            f"inbox/{destination_name}",
+            now,
+            now,
+        ),
+    )
+    db.conn.execute(
+        "INSERT INTO job_events(job_id, event, from_status, to_status, details_json, created_at) "
+        "VALUES(?, 'created', NULL, 'queued', ?, ?)",
+        (ingest_id, json.dumps({"source": "review.apply"}, ensure_ascii=False), now),
+    )
+    result = {
+        "review_id": review["id"],
+        "action": action,
+        "status": "queued",
+        "revision": revision,
+        "inbox_path": f"inbox/{destination_name}",
+        "ingest_job_id": ingest_id,
+    }
+    _finish_job_success(
+        db, job_id, now, result, worker_id, action, review["id"],
+        {
+            "action": action,
+            "review_id": review["id"],
+            "revision": revision,
+            "review_status": "queued",
+            "inbox_file": destination_name,
+            "ingest_job_id": ingest_id,
+        },
+    )
+    return result
+
+
+def _finish_move_phase(db, job, worker_id, destination_name, now):
+    action = job["payload"]["action"]
+    review_id = job["payload"]["review_id"]
+    review = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+    if review is None:
+        raise RuntimeError("review missing during finalize")
+    review = dict(review)
+    metadata = job["payload"].get("metadata") if action == "approve" else None
+    destination_relative = _logical_path(destination_name, "inbox")
+    result = _finalize_move_result(
+        db, job["id"], worker_id, review, action, metadata, destination_name,
+        int(review["revision"]), now,
+    )
+    if destination_relative != destination_name:
+        pass
+    return result
 
 
 def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarantine_dir=None):
@@ -174,11 +429,9 @@ def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarant
     if job["status"] != "running" or job.get("worker_id") != worker_id:
         return _fail_job(db, job_id, worker_id, "job_not_claimed", "Job must be claimed by this worker before processing.")
     payload = job["payload"]
-    action = payload.get("action")
-    review_id = payload.get("review_id")
-    expected_revision = payload.get("expected_revision")
-    if action not in {"approve", "reject", "requeue"} or not isinstance(review_id, int):
-        return _fail_job(db, job_id, worker_id, "invalid_job_payload", "Job payload is missing a valid action or review_id.")
+    action, review_id, expected_revision, payload_error = _validate_payload(payload)
+    if payload_error:
+        return _fail_job(db, job_id, worker_id, "invalid_job_payload", payload_error)
     review_row = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
     if review_row is None:
         return _fail_job(db, job_id, worker_id, "review_not_found", f"Review {review_id} does not exist.", action, review_id)
@@ -189,171 +442,148 @@ def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarant
             f"Review revision is {review['revision']} but job expected {expected_revision}.",
             action, review_id,
         )
-    allowed_statuses = {"pending"} if action in {"approve", "requeue"} else {"pending", "failed"}
+    allowed_statuses = {"pending", "failed"}
     if review["status"] not in allowed_statuses:
         return _fail_job(
             db, job_id, worker_id, "review_state_conflict",
             f"Review status is {review['status']}; action {action} requires {sorted(allowed_statuses)}.",
             action, review_id,
         )
-    metadata = payload.get("metadata") if action == "approve" else None
-    if action == "approve":
-        if not isinstance(metadata, dict) or not str(metadata.get("artist") or "").strip() or not str(metadata.get("title") or "").strip():
-            return _fail_job(db, job_id, worker_id, "invalid_job_payload", "Approval metadata requires artist and title.", action, review_id)
-    if action == "reject" and not str(payload.get("note") or "").strip():
-        return _fail_job(db, job_id, worker_id, "invalid_job_payload", "Rejection requires a non-empty note.", action, review_id)
+    if action == "reject":
+        try:
+            _begin_immediate(db)
+            current = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+            if current is None or int(current["revision"]) != int(review["revision"]) or current["status"] != review["status"]:
+                db.conn.rollback()
+                return _fail_job(db, job_id, worker_id, "stale_revision", "Review changed before the job could be applied.", action, review_id)
+            result = _finalize_reject(db, job_id, worker_id, review, payload, now_iso())
+            db.conn.commit()
+        except Exception:
+            db.conn.rollback()
+            return _fail_job(db, job_id, worker_id, "apply_failed", "Review rejection could not be stored.", action, review_id)
+        return {"job_id": job_id, "status": "succeeded", "result": result}
 
-    digest = review.get("sha256")
-    source = None
+    source = _resolve_source(review, quarantine_dir)
+    if not source.is_file():
+        summary = f"Quarantined file is missing for review {review_id}."
+        _fail_claimed_review(db, job_id, worker_id, review_id, action, "file_missing", summary)
+        return {"job_id": job_id, "status": "failed_terminal", "error_code": "file_missing", "error_summary": summary}
+    metadata = payload.get("metadata") if action == "approve" else None
     destination = None
-    if action in {"approve", "requeue"}:
-        source = _resolve_source(review, quarantine_dir)
-        if not source.is_file():
-            return _fail_job(db, job_id, worker_id, "file_missing", f"Quarantined file not found: {source}.", action, review_id)
-        if not digest:
-            digest = sha256_file(source)
-        destination = _unique_destination(inbox_dir, source)
-    now = now_iso()
-    new_revision = int(review["revision"]) + 1
-    if action == "approve":
-        new_status = "queued"
-        resolution_note = f"metadata approved; inbox/{destination.name}"
-    elif action == "requeue":
-        new_status = "queued"
-        resolution_note = f"requeued for automatic processing; inbox/{destination.name}"
-    else:
-        new_status = "rejected"
-        resolution_note = str(payload.get("note")).strip()
-    outcome = {"approve": "review_approved", "requeue": "review_requeued_auto", "reject": "review_rejected"}[action]
-    moved = False
+    phase_revision = int(review["revision"]) + 1
     try:
         _begin_immediate(db)
-        current_review = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
-        if (
-            current_review is None
-            or int(current_review["revision"]) != int(review["revision"])
-            or current_review["status"] != review["status"]
-        ):
+        current = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+        if current is None or int(current["revision"]) != int(review["revision"]) or current["status"] != review["status"]:
             db.conn.rollback()
             return _fail_job(db, job_id, worker_id, "stale_revision", "Review changed before the job could be applied.", action, review_id)
+        destination = _unique_destination(inbox_dir, source, review_id, job_id)
+        intent = {
+            "step": "moving",
+            "review_id": review_id,
+            "action": action,
+            "revision": phase_revision,
+            "destination": destination.name,
+        }
         cursor = db.conn.execute(
-            "UPDATE review_queue SET status=?, revision=revision+1, resolution_note=?, "
-            "resolved_at=CASE WHEN ? IS NOT NULL THEN ? ELSE resolved_at END "
+            "UPDATE review_queue SET status='queued', revision=?, resolution_note=? "
             "WHERE id=? AND revision=? AND status=?",
-            (
-                new_status,
-                resolution_note,
-                now if action == "reject" else None,
-                now if action == "reject" else None,
-                review_id,
-                review["revision"],
-                review["status"],
-            ),
+            (phase_revision, "applying review decision", review_id, review["revision"], review["status"]),
         )
         if cursor.rowcount != 1:
             db.conn.rollback()
             return _fail_job(db, job_id, worker_id, "stale_revision", "Review changed before the job could be applied.", action, review_id)
-        if action == "approve":
-            db.conn.execute(
-                "INSERT INTO manual_overrides(sha256, review_id, metadata_json, created_at, applied_at, applied_file_id) "
-                "VALUES(?,?,?,?,NULL,NULL) ON CONFLICT(sha256) DO UPDATE SET "
-                "review_id=excluded.review_id, metadata_json=excluded.metadata_json, "
-                "created_at=excluded.created_at, applied_at=NULL, applied_file_id=NULL",
-                (digest, review_id, json.dumps(metadata, ensure_ascii=False), now),
-            )
-        elif action == "requeue":
-            db.conn.execute("DELETE FROM manual_overrides WHERE sha256=?", (digest,))
-        history_note = metadata if action == "approve" else (payload.get("note") if action == "reject" else "requeued for automatic matching")
-        db.conn.execute(
-            "INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, recording_id, "
-            "file_id, review_id, note, created_at) VALUES(?,?,?,?,NULL,NULL,?,?,?)",
-            (
-                f"inbox/{destination.name}" if destination else review.get("inbox_path"),
-                review.get("quarantined_path"),
-                digest,
-                outcome,
-                review_id,
-                json.dumps(history_note, ensure_ascii=False) if isinstance(history_note, dict) else str(history_note),
-                now,
-            ),
-        )
-        ingest_id = None
-        if action in {"approve", "requeue"}:
-            ingest_id = f"job_{uuid4().hex}"
-            db.conn.execute(
-                "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
-                "created_at, updated_at) VALUES(?, 'ingest.process', 'queued', ?, ?, 'inbox', ?, ?, ?)",
-                (
-                    ingest_id,
-                    json.dumps({"review_id": review_id, "inbox_path": destination.name, "source": "review.apply"}, ensure_ascii=False),
-                    review_id,
-                    destination.name,
-                    now,
-                    now,
-                ),
-            )
-            db.conn.execute(
-                "INSERT INTO job_events(job_id, event, from_status, to_status, details_json, created_at) "
-                "VALUES(?, 'created', NULL, 'queued', ?, ?)",
-                (ingest_id, json.dumps({"source": "review.apply"}, ensure_ascii=False), now),
-            )
-        result = {
-            "review_id": review_id,
-            "action": action,
-            "status": new_status,
-            "revision": new_revision,
-            "inbox_path": f"inbox/{destination.name}" if destination else None,
-            "ingest_job_id": ingest_id,
-        }
-        db.conn.execute(
-            "UPDATE jobs SET status='succeeded', result_json=?, finished_at=?, updated_at=? WHERE id=?",
-            (json.dumps(result, ensure_ascii=False), now, now, job_id),
-        )
-        attempt = db.conn.execute(
-            "SELECT id FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
-            (job_id,),
-        ).fetchone()
-        if attempt is not None:
-            db.conn.execute(
-                "UPDATE job_attempts SET status='succeeded', finished_at=? WHERE id=?",
-                (now, attempt["id"]),
-            )
+        db.conn.execute("UPDATE jobs SET result_json=?, updated_at=? WHERE id=?", (json.dumps(intent, ensure_ascii=False), now_iso(), job_id))
         db.conn.execute(
             "INSERT INTO job_events(job_id, event, from_status, to_status, details_json, created_at) "
-            "VALUES(?, 'completed', 'running', 'succeeded', ?, ?)",
-            (job_id, json.dumps(result, ensure_ascii=False), now),
+            "VALUES(?, 'move_intent', 'running', 'running', ?, ?)",
+            (job_id, json.dumps(intent, ensure_ascii=False), now_iso()),
         )
-        audit_details = {
-            "action": action,
-            "review_id": review_id,
-            "revision": new_revision,
-            "review_status": new_status,
-            "inbox_file": destination.name if destination else None,
-            "ingest_job_id": ingest_id,
-        }
-        db.conn.execute(
-            "INSERT INTO audit_events(occurred_at, actor_type, actor_id, action, entity_type, entity_id, "
-            "request_id, job_id, outcome, safe_details_json) VALUES(?, 'worker', ?, ?, 'review', ?, NULL, ?, "
-            "'succeeded', ?)",
-            (now, worker_id, f"review.{action}", str(review_id), job_id, json.dumps(audit_details, ensure_ascii=False)),
-        )
-        if action in {"approve", "requeue"}:
-            _safe_move(source, destination)
-            moved = True
         db.conn.commit()
-    except Exception as error:
+    except Exception:
         db.conn.rollback()
-        if moved and destination is not None and source is not None:
-            try:
-                if destination.exists() and not source.exists():
-                    _safe_move(destination, source)
-            except OSError:
-                pass
-        return _fail_job(
-            db, job_id, worker_id, "apply_failed",
-            f"{type(error).__name__}: {error}"[:300], action, review_id,
+        return _fail_job(db, job_id, worker_id, "apply_failed", "Review state update failed.", action, review_id)
+    try:
+        _safe_move(source, destination)
+    except Exception:
+        summary = "Could not move the quarantined file into inbox; check file permissions and worker logs."
+        _fail_claimed_review(db, job_id, worker_id, review_id, action, "move_failed", summary)
+        return {"job_id": job_id, "status": "failed_terminal", "error_code": "move_failed", "error_summary": summary}
+    try:
+        _begin_immediate(db)
+        updated_review = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+        if updated_review is None or updated_review["status"] != "queued" or int(updated_review["revision"]) != phase_revision:
+            db.conn.rollback()
+            return {"job_id": job_id, "status": "failed_retryable", "error_code": "reconcile_required", "error_summary": "Review state changed during file move."}
+        result = _finalize_move_result(
+            db, job_id, worker_id, dict(updated_review), action, metadata, destination.name, phase_revision, now_iso()
         )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        return {"job_id": job_id, "status": "failed_retryable", "error_code": "reconcile_required", "error_summary": "File moved; database finalization requires reconciliation."}
     return {"job_id": job_id, "status": "succeeded", "result": result}
+
+
+def reconcile_review_jobs(db, inbox_dir=None, quarantine_dir=None):
+    inbox_dir = Path(inbox_dir) if inbox_dir is not None else DEFAULT_INBOX
+    quarantine_dir = Path(quarantine_dir) if quarantine_dir is not None else DEFAULT_QUARANTINE
+    results = []
+    jobs = db.conn.execute(
+        "SELECT * FROM jobs WHERE type='review.apply' AND status='running' ORDER BY created_at, id"
+    ).fetchall()
+    for row in jobs:
+        job = _job_dict(row)
+        intent = job.get("result") or {}
+        if intent.get("step") != "moving":
+            continue
+        action = job["payload"].get("action")
+        review_id = job["payload"].get("review_id")
+        destination_name = intent.get("destination")
+        if action not in {"approve", "requeue"} or not review_id or not destination_name:
+            results.append(_fail_job(db, job["id"], job.get("worker_id") or "worker", "invalid_job_payload", "Running job has invalid move intent.", "review.apply", review_id))
+            continue
+        review_row = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+        if review_row is None:
+            results.append(_fail_job(db, job["id"], job.get("worker_id") or "worker", "review_not_found", "Review not found during reconciliation.", action, review_id))
+            continue
+        review = dict(review_row)
+        source = _resolve_source(review, quarantine_dir)
+        destination = inbox_dir / destination_name
+        if not destination.is_file():
+            if source.is_file():
+                try:
+                    _safe_move(source, destination)
+                except Exception:
+                    results.append(_fail_claimed_review(db, job["id"], job.get("worker_id") or "worker", review_id, action, "move_failed", "Could not complete file move during reconciliation."))
+                    continue
+            else:
+                results.append(_fail_claimed_review(db, job["id"], job.get("worker_id") or "worker", review_id, action, "file_missing", "File missing during reconciliation."))
+                continue
+        try:
+            _begin_immediate(db)
+            current_review = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
+            if current_review is None or current_review["status"] != "queued":
+                db.conn.rollback()
+                results.append(_fail_job(db, job["id"], job.get("worker_id") or "worker", "review_state_conflict", "Review state conflict during reconciliation.", action, review_id))
+                continue
+            result = _finalize_move_result(
+                db,
+                job["id"],
+                job.get("worker_id") or "worker",
+                dict(current_review),
+                action,
+                job["payload"].get("metadata"),
+                destination_name,
+                int(current_review["revision"]),
+                now_iso(),
+            )
+            db.conn.commit()
+            results.append({"job_id": job["id"], "status": "succeeded", "result": result})
+        except Exception:
+            db.conn.rollback()
+            results.append({"job_id": job["id"], "status": "failed_retryable", "error_code": "reconcile_required"})
+    return results
 
 
 def run_review_jobs(db, worker_id="worker-1", inbox_dir=None, quarantine_dir=None, max_jobs=100):

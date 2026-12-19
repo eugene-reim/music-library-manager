@@ -45,7 +45,8 @@ def migrate(database_path):
 
 
 def seed_review(database_path, review_id=1, *, status="pending", reason="metadata_review",
-                title="Song", revision=1, details=None, quarantined_path="/tmp/does-not-move.flac"):
+                title="Song", revision=1, details=None, quarantined_path="/tmp/does-not-move.flac",
+                created_at=STAMP):
     conn = sqlite3.connect(database_path)
     try:
         conn.execute(
@@ -63,7 +64,7 @@ def seed_review(database_path, review_id=1, *, status="pending", reason="metadat
                 "reason": reason,
                 "details": json.dumps(details or {}, ensure_ascii=False),
                 "status": status,
-                "created": STAMP,
+                "created": created_at,
                 "revision": revision,
             },
         )
@@ -225,3 +226,68 @@ def test_review_state_conflict_and_active_job_conflict(tmp_path):
     assert second.status_code == 409
     assert second.json()["code"] == "review_job_active"
     assert "queue" in second.json()["detail"].lower() or "job" in second.json()["detail"].lower()
+
+
+def test_date_filter_and_logical_paths_in_responses(tmp_path):
+    app, database_path = make_app(tmp_path)
+    seed_review(database_path, 1, created_at="2026-01-01T10:00:00+00:00")
+    seed_review(database_path, 2, created_at="2026-02-02T10:00:00+00:00",
+                quarantined_path="/home/operator/Music/quarantine/metadata_review/song.mp3")
+    with TestClient(app) as client:
+        january = client.get("/api/v1/reviews", params={"date": "2026-01-01"})
+        february = client.get("/api/v1/reviews", params={"date": "2026-02-02"})
+        bad_date = client.get("/api/v1/reviews", params={"date": "02-02-2026"})
+        detail = client.get("/api/v1/reviews/2")
+        listed = client.get("/api/v1/reviews")
+    assert [item["id"] for item in january.json()["items"]] == [1]
+    assert [item["id"] for item in february.json()["items"]] == [2]
+    assert bad_date.status_code == 422
+    assert bad_date.json()["code"] == "validation_error"
+    assert detail.json()["quarantined_path"] == "quarantine/metadata_review/song.mp3"
+    assert "/home/operator" not in detail.text
+    assert "/home/operator" not in listed.text
+
+
+def test_unhandled_database_and_server_errors_are_problem_json(tmp_path):
+    from sqlalchemy.exc import OperationalError
+
+    app, _ = make_app(tmp_path)
+
+    @app.get("/api/v1/_test-db-error")
+    def db_error():
+        raise OperationalError("SELECT 1", {}, Exception("/home/secret/path"))
+
+    @app.get("/api/v1/_test-server-error")
+    def server_error():
+        raise RuntimeError("boom /home/secret/path")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        db_response = client.get("/api/v1/_test-db-error")
+        server_response = client.get("/api/v1/_test-server-error")
+    assert db_response.status_code == 503
+    assert db_response.headers["content-type"].startswith("application/problem+json")
+    assert db_response.json()["code"] == "database_unavailable"
+    assert "/home/secret" not in db_response.text
+    assert server_response.status_code == 500
+    assert server_response.headers["content-type"].startswith("application/problem+json")
+    assert server_response.json()["code"] == "internal_error"
+    assert "/home/secret" not in server_response.text
+
+
+def test_unique_active_review_job_index_blocks_duplicate_queued_jobs(tmp_path):
+    app, database_path = make_app(tmp_path)
+    seed_review(database_path, 1)
+    conn = sqlite3.connect(database_path)
+    try:
+        index_names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "uq_jobs_active_review_apply" in index_names
+        insert_sql = (
+            "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
+            "created_at, updated_at) VALUES(:id, 'review.apply', 'queued', '{}', 1, 'review', '1', :ts, :ts)"
+        )
+        conn.execute(insert_sql, {"id": "job-1", "ts": STAMP})
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(insert_sql, {"id": "job-2", "ts": STAMP})
+        conn.rollback()
+    finally:
+        conn.close()

@@ -3,6 +3,7 @@ from uuid import uuid4
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
@@ -71,6 +72,28 @@ def register_problem_handlers(app) -> None:
             code="http_error",
             title="Request failed",
             detail=detail,
+            instance=request.url.path,
+            request_id=request_id_for(request),
+        )
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable_handler(request: Request, exc: OperationalError):
+        return problem_response(
+            status=503,
+            code="database_unavailable",
+            title="Database temporarily unavailable",
+            detail="The catalog database is temporarily unavailable. Retry the request later; check service logs with request_id.",
+            instance=request.url.path,
+            request_id=request_id_for(request),
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        return problem_response(
+            status=500,
+            code="internal_error",
+            title="Internal server error",
+            detail="An unexpected server error occurred. Share request_id with the operator and check service logs.",
             instance=request.url.path,
             request_id=request_id_for(request),
         )
