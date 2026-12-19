@@ -1,6 +1,6 @@
 # Yandex Music Playlist Monitor
 
-The playlist monitor polls one or more configured Yandex Music playlists with a user-authorized OAuth Device Flow token. It records playlist changes in the catalog SQLite database and performs one-way acquisition of newly added tracks into `inbox` for the existing import worker.
+The playlist monitor polls one or more configured Yandex Music playlists with a user-authorized OAuth Device Flow token. It records playlist changes in the catalog SQLite database and performs one-way acquisition of newly added tracks into `inbox` for the existing import worker. It uses the shared client in `worker/yandex_music_client.py`; see [yandex-music-client.md](yandex-music-client.md) for token sources, masking, retry rules and typed authorization/favorites/track/album methods.
 
 ## Security and access boundaries
 

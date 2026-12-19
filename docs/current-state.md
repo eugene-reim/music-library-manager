@@ -13,6 +13,7 @@
 - An administrative CLI for listing, approving, rejecting and requeueing records.
 - Batch bulk import through `bulk_import.py` and `run_bulk_all.py`.
 - Standalone Yandex Music playlist monitor CLI with OAuth Device Flow, playlist diffs and one-way acquisition into `inbox`.
+- Shared in-house Yandex Music client: typed authorization state, favorites, tracks, albums and download info; token loading from external file or environment with repr/log masking; bounded retries with Retry-After seconds/HTTP-date support; local-mock tests without real tokens. See [yandex-music-client.md](yandex-music-client.md).
 - Initial `backend` package: FastAPI app factory, Pydantic settings, SQLAlchemy 2/Alembic baseline, SQLite WAL configuration and typed health, meta and artists skeleton endpoints.
 - Initial `frontend` package: Svelte 5/SvelteKit static SPA with Tailwind/shadcn-svelte tokens, theme toggle, navigation shell, typed API client, TanStack Svelte Query and FastAPI static serving.
 - Container runtime artifacts: one multi-stage Docker image with web/API and worker entrypoints, the `deploy/compose.media.yml` fragment under opt-in profiles, and deployment/rollback documentation. Live host Compose changes are not applied yet.

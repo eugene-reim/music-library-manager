@@ -87,6 +87,10 @@ docker exec music-library-worker python3 /app/worker/catalog_admin.py requeue 1
 
 For releases, the path is `<albumartist>/<year> - <album>/<track> <title>` so tracks from one album land in one folder even when imported one by one. Compilations use `Compilations/<year> - <album>/<track> <title>`. A track without a release is imported as a single in `<artist>/<title>`. See [library-contract.md](../docs/library-contract.md) for the full path and tag rules.
 
+## Yandex Music client
+
+`worker/yandex_music_client.py` is the shared in-house client for the playlist monitor and future sync jobs. It provides typed account status, favorites, track, album and download methods; token loading from a strict token file or external environment secret; token/secret masking in reprs and helpers; and bounded retries honoring `Retry-After` seconds or HTTP dates. See [yandex-music-client.md](../docs/yandex-music-client.md).
+
 ## Quarantine reasons
 
 - `decode_failed`, `fingerprint_failed`, `missing_metadata`, `read_failed`;
