@@ -619,7 +619,7 @@ def test_migration_refuses_duplicate_active_files_without_deleting_rows(tmp_path
     connection = sqlite3.connect(database_path)
     try:
         assert connection.execute("SELECT COUNT(*) FROM files WHERE status='active'").fetchone()[0] == 2
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(files)")}
-        assert "revision" not in columns
+        indexes = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert "uq_files_one_active_per_recording" not in indexes
     finally:
         connection.close()

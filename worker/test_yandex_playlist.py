@@ -46,7 +46,7 @@ class MigrationTests(unittest.TestCase):
             finally:
                 db.close()
 
-            self.assertEqual(version, "3")
+            self.assertEqual(version, "4")
             self.assertEqual(artist_count, 1)
             self.assertTrue({
                 "yandex_playlists",

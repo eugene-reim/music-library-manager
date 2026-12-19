@@ -335,7 +335,7 @@ def _rebuild_sources_for_v2() -> None:
         return
     op.execute("ALTER TABLE sources RENAME TO sources_legacy")
     op.execute(TARGET_TABLE_SQL["sources"])
-    copy_columns = ["id", "file_id", "url", "kind", "notes", "created_at"]
+    copy_columns = ["id", "file_id", "quality_upgrade_id", "url", "kind", "notes", "created_at"]
     existing = [column for column in copy_columns if column in columns]
     column_list = ", ".join(existing)
     op.execute(f"INSERT INTO sources ({column_list}) SELECT {column_list} FROM sources_legacy")
