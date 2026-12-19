@@ -1,5 +1,7 @@
 # GitHub workflow
 
+Рабочая доска: [Music Library Manager - Development](https://github.com/users/eugene-reim/projects/5).
+
 ## Источник истины
 
 - GitHub Issues являются источником истины для задач и решений.

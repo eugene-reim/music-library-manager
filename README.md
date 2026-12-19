@@ -45,6 +45,12 @@ docs/      видение, архитектура, модель данных и 
 
 Правила: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 
+## GitHub workflow
+
+- [GitHub Project: Music Library Manager - Development](https://github.com/users/eugene-reim/projects/5)
+- [GitHub Issues](https://github.com/eugene-reim/music-library-manager/issues)
+- [Правила работы с доской](docs/github-workflow.md)
+
 ## Документация
 
 - [docs/vision.md](docs/vision.md)
