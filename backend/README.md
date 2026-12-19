@@ -43,8 +43,11 @@ The initial migration adopts an existing compatible `artists` table from the cur
 
 ## Running the API
 
+For host runs set a writable local database path, for example `/tmp/mlm/catalog.sqlite3`:
+
 ```sh
-uvicorn backend.main:create_app --factory --host 127.0.0.1 --port 8000
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 \
+  uvicorn backend.main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 Available skeleton endpoints under `/api/v1`:

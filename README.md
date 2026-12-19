@@ -80,7 +80,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e ".[dev]"
 python -m pytest tests/backend
-alembic upgrade head
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic upgrade head
 ```
 
 Full web interface and target deployment instructions will appear in later stages.

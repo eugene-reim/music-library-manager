@@ -25,13 +25,13 @@ These entities are not part of the music domain, but live in the same SQLite dat
 - `job_event`: job state transition log for diagnostics.
 - `idempotency_key`: mutating HTTP request key, body hash and stored response.
 - `audit_event`: append-only user and system action log without tokens or secrets.
-- `settings`: non-secret deployment parameters and preferences only; secrets live outside the database.
 
 ## Ownership and Mutation
 
 - Catalog domain tables are owned by worker for writing. Web/API reads them for queries and does not modify them directly.
 - Web/API creates incoming `job`, `idempotency_key` and audit records for user commands.
 - Worker claims jobs atomically, updates job state, attempts and events, and modifies the domain catalog and file volumes.
+- Read-only deployment settings reported by `GET /api/v1/settings` are projected from environment/deployment configuration, not from a mutable catalog table; secrets never enter the database.
 - `audit_event` is append-only. The API does not delete or rewrite audit.
 - Only worker modifies `inbox`, `library` and `quarantine` file volumes. External producers write only completed files to `inbox` via a temporary name.
 - Only the worker adapter reads the Yandex Music secret; it is not stored in SQLite, returned by API or written to audit.
@@ -58,13 +58,15 @@ These entities are not part of the music domain, but live in the same SQLite dat
 - `rejected`: user rejected the record; file is not deleted.
 - `failed`: decision application failed; reason is stored in history and audit.
 
-Review transitions happen only through worker execution of a `review.apply` job or automatic processing result. API commands carry `revision`/`If-Match`; a repeat with stale state is refused, and a version conflict sends the record to review. If worker never accepts the command job, the review remains `pending` and job history records the failure.
+Review transitions happen only through worker execution of a `review.apply` job or automatic processing result. API commands carry `revision`/`If-Match`; a repeat with stale state is refused, and a version conflict sends the record to review. If no worker has claimed the command job, the job stays `queued` and review stays `pending`. If worker claims the job and rejects it before transitioning review, review stays `pending` and job records `failed_terminal`. After worker sets `queued`, a later application failure moves review to `failed` with the reason in history and audit.
 
 ### File
 
 - `active`: the single active physical copy of the recording.
-- `replaced`: file replaced by a better version, relationship preserved via `replaced_by_file_id`.
+- `pending_replacement`: validated better file of the same recording/version held in `quarantine/pending-replacement/...` and linked to a quality candidate as `candidate_file_id`; it is not visible in `library` and never becomes active automatically.
+- `replaced`: former active file replaced by a better version, preserved with `replaced_by_file_id`; when deletion was not explicitly confirmed, its retained physical copy lives under `quarantine/replaced/...`.
 - `missing`: file absent from the volume, `library.reconcile` required.
+- `purged`: retained `replaced` physical copy was explicitly deleted after confirmation; metadata, history and audit are preserved.
 
 Automatic deletion of unique versions, the old collection or a Lossy file during quality upgrade is forbidden.
 
@@ -111,6 +113,8 @@ Priority:
 4. Another available Lossy.
 
 Each file stores codec, bitrate, sample rate, bit depth, duration, SHA256, Chromaprint, source and upgrade status. Transcoding Lossy to Lossless and inflating parameters are forbidden. An upgrade candidate stores a permitted source link when known.
+
+When a validated better file of the same recording/version arrives through `ingest.process`, worker never replaces the active file automatically. It stages the file as `pending_replacement` in `quarantine/pending-replacement/...`, links it to the quality candidate as `candidate_file_id` (candidate status `candidate_ready`) and waits for an explicit `quality.apply` command. `quality.apply` moves the candidate into `library`, marks the old active file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or deletes it only when the request explicitly confirms deletion. Retained replaced copies can later be removed only through `file.purge_replaced` after explicit confirmation, preserving metadata and audit.
 
 ## Synchronization
 

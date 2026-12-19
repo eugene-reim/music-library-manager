@@ -82,9 +82,9 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 
 - Web/API is a local operator service. Bind it to loopback or an internal Docker network behind the existing authenticated reverse proxy; direct exposure to an untrusted LAN or the public internet is forbidden by default.
 - When authentication is enabled, callers use either a scoped operator bearer token or an identity asserted by the trusted reverse proxy after successful authentication. Untrusted clients must not be able to set identity headers directly.
-- Requester identity for `Idempotency-Key` scoping and audit `actor_id` comes from that authenticated subject. Missing or invalid credentials return `401`; an authenticated subject without permission returns `403`.
+- Requester identity for `Idempotency-Key` scoping and audit `actor_id` comes from that authenticated subject. Missing or invalid credentials return `401`; an authenticated subject without permission returns `403`. In explicit no-auth loopback mode the fixed identity is `local_operator`; it must never be accepted from a non-loopback connection.
 - A local single-operator loopback deployment may omit proxy authentication. If no authentication is configured, binding to a non-loopback interface is a configuration error.
-- Browser mutating requests require same-origin behavior plus a CSRF token or equivalent same-site protection. `Idempotency-Key` does not replace authentication or CSRF checks.
+- Browser mutating requests require an explicit same-origin `Origin` check plus either a CSRF token or SameSite cookie protection; missing or cross-origin requests are rejected. `Idempotency-Key` does not replace authentication, origin validation or CSRF checks.
 - Secrets and bearer tokens must never appear in URLs, logs, audit records or responses.
 
 ## 3. Planned Endpoints
@@ -109,10 +109,13 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 | `GET` | `/api/v1/recordings/{recording_id}` | Recording card: version, artists, releases, files, sources, candidates and history | No |
 | `GET` | `/api/v1/releases` | Release list | No |
 | `GET` | `/api/v1/releases/{release_id}` | Release card and track list | No |
-| `GET` | `/api/v1/files/{file_id}` | File passport, quality, SHA256, Chromaprint and related sources | No |
+| `GET` | `/api/v1/files/{file_id}` | File passport, quality, state, SHA256, Chromaprint and related sources | No |
+| `POST` | `/api/v1/files/{file_id}/purge` | Explicitly delete a retained `replaced` physical copy after confirmation | Job, audit |
 | `POST` | `/api/v1/library/reconcile` | Enqueue `library.reconcile` to compare existing `library` with the catalog | Creates job and audit |
 
 `library.reconcile` indexes new files and fixes unambiguous path mismatches. It does not delete unique versions, overwrite active files or start writing to `library` without verifying that the previous writer is stopped.
+
+`purge` requires body `{"confirm": true}` and is allowed only when the file state is `replaced`; it returns `409` for active, `pending_replacement`, `missing` or unknown files. The `file.purge_replaced` job deletes only the retained physical copy, marks metadata `purged` and keeps history/audit. Files removed from playlists or favorites are not eligible through this endpoint.
 
 ### Review Queue
 
@@ -124,7 +127,7 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 | `POST` | `/api/v1/reviews/{review_id}/reject` | Reject without deleting the file, enqueue `review.apply` with action `reject` | Job, audit |
 | `POST` | `/api/v1/reviews/{review_id}/requeue` | Return to automatic processing, enqueue `review.apply` with action `requeue` | Job, audit |
 
-`approve` body: required `artist`, `title`; optional `album`, `albumartist`, `track`, `disc`, `date`, `version_type`, `base_title`, `version_flags`. Web/API validates fields and stores command intent in a job; worker applies the catalog change, moves the file from `quarantine` to `inbox` and enqueues `ingest.process` only after a successful step. `reject` requires a non-empty `note`. All three commands require the current `revision` via `If-Match`; stale state returns `412`. Web/API never writes `review_queue` directly: the review remains `pending` until worker claims or accepts the `review.apply` job and sets `queued`; if the command fails before worker accepts it, the review stays pending and the job records the error.
+`approve` body: required `artist`, `title`; optional `album`, `albumartist`, `track`, `disc`, `date`, `version_type`, `base_title`, `version_flags`. Web/API validates fields and stores command intent in a job; worker applies the catalog change, moves the file from `quarantine` to `inbox` and enqueues `ingest.process` only after a successful step. `reject` requires a non-empty `note`. All three commands require the current `revision` via `If-Match`; stale state returns `412`. Web/API never writes `review_queue` directly. The review remains `pending` while no worker has claimed the job. Worker sets `queued` when it claims the valid `review.apply` command; if validation fails before that transition, the review stays `pending` and the job records `failed_terminal`; if failure happens after worker sets `queued`, worker moves the review to `failed` with the reason.
 
 ### Quality
 
@@ -136,7 +139,11 @@ This document defines the target boundaries between web/API, worker, catalog, fi
 | `POST` | `/api/v1/quality-upgrades/{upgrade_id}/fetch` | Enqueue `source.fetch` for the best permitted source of this candidate | Job, audit |
 | `POST` | `/api/v1/quality-upgrades/{upgrade_id}/replace` | Explicitly apply a validated better file as the active replacement | Job, audit |
 
-Automatic Lossy to Lossless transcoding is forbidden. `quality.scan` only computes candidates and links to permitted sources. `fetch` requires a known permitted source and returns `409` if a matching active file or active fetch already exists or the candidate is terminal. `replace` requires current `revision` via `If-Match` and a body with `new_file_id`; optional `delete_old_copy` defaults to `false`. If `delete_old_copy` is `true`, the request must also include `confirm_delete_old_copy: true` and `revision` confirmation, otherwise API returns `422`. The replacement job `quality.apply` validates that the new file is a better permitted version of the same recording/version, marks the old file `replaced` with a link, preserves history, and removes the old physical copy only after explicit confirmation. Replacing an active file never happens automatically.
+Automatic Lossy to Lossless transcoding is forbidden. `quality.scan` only computes candidates and links to permitted sources. `fetch` requires a known permitted source and returns `409` if a matching active file or active fetch already exists or the candidate is terminal.
+
+Candidate staging lifecycle: when `source.fetch` places a better file into `inbox`, `ingest.process` validates it through the normal pipeline. If it matches the same recording and version as the active file, `ingest.process` never activates it automatically. Worker records a `files` row in state `pending_replacement`, moves the validated file to `quarantine/pending-replacement/...`, and links it to the quality candidate as `candidate_file_id` (candidate status `candidate_ready`). A file of a different version or a non-better quality follows normal duplicate/review rules. `GET /api/v1/quality-upgrades/{upgrade_id}` exposes `candidate_file_id` once ready.
+
+`replace` requires current `revision` via `If-Match` and a body with `new_file_id`; optional `delete_old_copy` defaults to `false`. `new_file_id` must equal the upgrade candidate's `candidate_file_id` with `pending_replacement` status of the same recording and version; otherwise API returns `409 candidate_not_ready` or `422`. If `delete_old_copy` is `true`, the request must also include `confirm_delete_old_copy: true` and a matching `revision` confirmation, otherwise API returns `422`. The replacement job `quality.apply` moves the candidate into `library` as the new `active` file, marks the old active file `replaced` with `replaced_by_file_id`, preserves recording/version history and audit, and updates the upgrade to `applied`. With `delete_old_copy=false`, the old physical copy is moved to `quarantine/replaced/...` and remains available for a later explicit purge. Replacing an active file never happens automatically.
 
 ### Yandex Music
 
@@ -170,11 +177,12 @@ Manual retry creates a linked `retry_of_job_id` record instead of overwriting th
 
 | Type | Trigger | Owner | Main actions | Idempotency key |
 | --- | --- | --- | --- | --- |
-| `ingest.process` | `inbox` watcher, completion of `review.apply` or `source.fetch` | Worker | Stabilization, FFprobe, full decode, SHA256, Chromaprint, version classification, duplicate checks, MusicBrainz, import or quarantine | `sha256` after hashing; before hashing `volume:relative_path:size:mtime` as watcher key |
+| `ingest.process` | `inbox` watcher, completion of `review.apply` or `source.fetch` | Worker | Stabilization, FFprobe, full decode, SHA256, Chromaprint, version classification, duplicate checks, MusicBrainz, import, quarantine or staging a validated better same-version file as `pending_replacement` | `sha256` after hashing; before hashing `volume:relative_path:size:mtime` as watcher key |
 | `review.apply` | `approve`, `reject`, `requeue` from web/API | Worker | Verify status and `revision`, apply decision, move file when required, write history and audit | `review:{id}:{revision}:{action}` |
 | `library.reconcile` | Manual run or maintenance schedule | Worker | Compare `library` with `files`, index missing records, report mismatches, fix unambiguous paths | `library.reconcile:{scope}:{request_id}` plus SHA256 check |
 | `quality.scan` | Import completion or manual run | Worker | Recompute quality, create and update upgrade candidates without replacing files | `quality.scan:{request_id}` |
-| `quality.apply` | Explicit replace command from web/API | Worker | Validate better file for same recording/version, mark old file `replaced` with link, preserve history, delete old copy only with explicit confirmation | `quality.apply:{upgrade_id}:{revision}:{new_file_id}` |
+| `quality.apply` | Explicit replace command from web/API | Worker | Validate `pending_replacement` candidate for same recording/version, move it into `library`, mark old file `replaced` or purge it with explicit confirmation, preserve history and update upgrade status | `quality.apply:{upgrade_id}:{revision}:{new_file_id}` |
+| `file.purge_replaced` | Explicit purge command from web/API | Worker | Delete retained physical copy only when file state is `replaced`; mark file `purged`, preserve metadata and audit | `file.purge_replaced:{file_id}:{sha256}` |
 | `yandex.sync` | Manual run or schedule | Worker and adapter | Fetch favorites, match with catalog, create `sync_run` and `sync_item`, record favorite removals | `yandex.sync:{connection_id}:{request_id}`, active job is not duplicated |
 | `source.fetch` | User request for a `sync_item` or quality candidate | Worker and source adapter | Download a permitted version into temporary staging, validate, atomically place in `inbox`, enqueue `ingest.process` | `source.fetch:{subject_id}:{source_id}:{expected_version}` |
 
@@ -271,7 +279,7 @@ After attempts are exhausted, the job becomes `failed_terminal` with a safe erro
 | SQLite file `catalog.sqlite3` | Shared database with table ownership | Web/API, worker, migration | WAL, short transactions, one domain writer, backup before migration. |
 | `inbox` | Producers write completed files; worker consumes | Worker, external import scripts | Temporary files are hidden; worker alone moves files and removes empty directories. |
 | `library` | Worker | Navidrome, Music Assistant, worker | Only worker moves and renames; external players read. Simultaneous writer from old `music-catalog` is forbidden. |
-| `quarantine` | Worker | Worker, web/API via catalog metadata | Files and `.reason.json`; approve/requeue moves through a job, reject does not delete. |
+| `quarantine` | Worker | Worker, web/API via catalog metadata | Files, `.reason.json`, validated `pending-replacement/` candidates and retained `replaced/` copies; approve/requeue moves through a job, reject does not delete. |
 | Yandex Music secret and token | Deployment owner; read only by worker adapter | Worker adapter only | Outside git, not in SQLite, API, logs or audit. |
 | External APIs and permitted sources | External owner | Worker adapters only | Authorized methods, limits, retry, no bypassing restrictions or DRM. |
 | Compose project `media` and deployment secrets | Homelab owner | Deployment tools | Product joins existing `media` project; no new independent stack. |

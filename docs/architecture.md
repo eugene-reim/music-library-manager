@@ -27,7 +27,7 @@ inbox
 
 Questionable records, damaged files and duplicates go to `quarantine` and `review_queue`. The current worker remains the sole owner of runtime volumes and the database until a separately approved transition to the new architecture.
 
-The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`) and the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI health/meta/artists skeleton). These pieces are transitional: full API contracts, background job orchestration, web UI and Compose service wiring are still future work.
+The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`) and the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI health/meta/artists skeleton). These pieces are transitional: full API implementation, background job orchestration, web UI and Compose service wiring are still future work.
 
 ## Target components
 
@@ -107,7 +107,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 - `inbox`: ingress zone for users, import scripts and permitted downloads. Producers write a hidden temporary file and rename it atomically. Worker claims stabilized files and moves them to `library` or `quarantine`.
 - `library`: the only active library. Worker is the only writer. Navidrome and Music Assistant read the volume read-only.
-- `quarantine`: files under review or with errors, plus `.reason.json`. Worker is the only writer. An `approve`/`requeue` decision returns the file to `inbox`; `reject` does not delete the file.
+- `quarantine`: files under review or with errors, plus `.reason.json`; also holds validated `pending-replacement/` candidates and retained `replaced/` copies. Writer is the only worker. An `approve`/`requeue` decision returns the file to `inbox`; `reject` does not delete the file.
 - `database`: SQLite and WAL/SHM companion files; backups stay outside git.
 - Writing to the same volume from both the old `music-catalog` and the new worker at the same time is forbidden. Ownership transfer happens only through a separate plan with backup and verification.
 
@@ -147,7 +147,8 @@ The repository also contains foundation pieces already merged on `main`: the sta
 - Quality priority: 24-bit Lossless, 16-bit Lossless, MP3 320 kbps, other available Lossy.
 - Lossy files become upgrade candidates through `quality.scan` or during import.
 - A candidate stores a permitted source link when known. Automatic Lossy to Lossless transcoding is forbidden.
-- Replacing an active file preserves `recording`, version, history and source relationship. The old physical copy is not deleted without separate user confirmation.
+- When a validated better same-version file arrives while an active copy exists, `ingest.process` stages it as `pending_replacement` under `quarantine/pending-replacement/...` and links it to the candidate. It never replaces the active file automatically.
+- Explicit `quality.apply` moves the candidate into `library`, marks the old file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or deletes it only with explicit confirmation. Retained replaced copies require explicit `file.purge_replaced` confirmation before physical deletion.
 
 ### Yandex Music synchronization
 
