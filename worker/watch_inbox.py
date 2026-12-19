@@ -490,6 +490,7 @@ def process_file(path, db):
                         details={"existing_file": duplicate["path"], "existing_file_id": duplicate["id"]}, add_review=False)
         return
     override = db.get_override(digest)
+    accept_distinct = bool(override and override["metadata"].get("accept_similar_version"))
     if override:
         om = override["metadata"]
         title = str(om.get("title") or title).strip()
@@ -521,15 +522,21 @@ def process_file(path, db):
         norm_text(title) == norm_text(best["title"]) or best["version_key"] == version_key or best["similarity"] >= 0.90
     ):
         details = {"match": best, "version_key": version_key}
-        if override:
-            db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
         if best["similarity"] >= 0.90 and best["coverage"] >= 0.95 and best["version_key"] == version_key:
+            if override:
+                db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
             quarantine_file(path, "duplicate_acoustic", db, sha256=digest, title=title, artist=artist, album=album, details=details, add_review=False)
-        elif best["similarity"] >= 0.90 and best["coverage"] >= 0.95:
-            quarantine_file(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details)
+            return
+        if accept_distinct:
+            log(f"ACCEPT DISTINCT {path.name}: {best['path']} similarity={best['similarity']:.4f}")
         else:
-            quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details)
-        return
+            if override:
+                db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
+            if best["similarity"] >= 0.90 and best["coverage"] >= 0.95:
+                quarantine_file(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details)
+            else:
+                quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details)
+            return
     confidence = "manual_review" if override else "musicbrainz_exact"
     if override:
         om = override["metadata"]
