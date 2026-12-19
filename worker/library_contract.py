@@ -9,13 +9,35 @@ class PathContractError(ValueError):
     pass
 
 
+def is_compilation(meta):
+    value = meta.get("compilation")
+    if isinstance(value, bool):
+        compilation = value
+    elif value is None:
+        compilation = False
+    else:
+        compilation = str(value).strip().casefold() in {"1", "true", "yes", "on"}
+    if not compilation:
+        albumartist = str(meta.get("albumartist") or "").strip().casefold()
+        compilation = albumartist == "various artists"
+    return compilation
+
+
+def _truncate_component(text, limit=150):
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text
+    return encoded[:limit].decode("utf-8", errors="ignore")
+
+
 def _clean_component(value, fallback="Unknown"):
     text = unicodedata.normalize("NFC", str(value or "")).strip()
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text)
-    text = re.sub(r"\s+", " ", text).strip(" .")
+    text = re.sub(r"\s+", " ", text)
+    text = _truncate_component(text).strip(" .")
     if not text or text in {".", ".."}:
         return fallback
-    return text[:150]
+    return text
 
 
 def _year(value):
@@ -46,9 +68,7 @@ def build_library_path(meta, suffix):
     year = _year(meta.get("release_date") or meta.get("date"))
     album_dir = f"{year} - {_clean_component(album, 'Unknown Album')}"
     track_title = f"{_track(meta.get('track'))} {title}"
-    albumartist_text = str(meta.get("albumartist") or "").strip().casefold()
-    compilation = bool(meta.get("compilation")) or albumartist_text == "various artists"
-    if compilation:
+    if is_compilation(meta):
         return f"Compilations/{album_dir}/{track_title}{suffix}"
     albumartist = _clean_component(
         meta.get("albumartist") or primary_artist_name(meta) or meta.get("artist_display"),

@@ -246,6 +246,31 @@ class WatchInboxMetadataTests(unittest.TestCase):
         self.assertEqual(self.db.conn.execute("SELECT confidence FROM recordings").fetchone()[0], "manual_review")
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 1)
 
+    def test_manual_override_with_various_artists_imports_as_compilation(self):
+        self.audio["tags"]["title"] = "Override Song"
+        self.db.save_override(
+            self.digest,
+            None,
+            {
+                "artist": "Artist",
+                "title": "Override Song",
+                "album": "Collection",
+                "albumartist": "Various Artists",
+                "track": "7",
+                "disc": "1",
+                "date": "2021",
+            },
+        )
+        self._patch("musicbrainz_lookup", side_effect=AssertionError("manual override must not call MusicBrainz"))
+        captured = self._fake_import("Compilations/2021 - Collection/07 Override Song.flac")
+
+        self._process()
+
+        self.assertEqual(captured["meta"]["albumartist"], "Various Artists")
+        self.assertEqual(captured["meta"]["compilation"], False)
+        file_row = self.db.conn.execute("SELECT path FROM files").fetchone()
+        self.assertEqual(file_row["path"], "Compilations/2021 - Collection/07 Override Song.flac")
+
     def _seed_existing_file(self, sha256):
         meta = {
             "title": "Song",

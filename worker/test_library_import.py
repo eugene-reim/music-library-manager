@@ -6,7 +6,9 @@ from pathlib import Path
 from unittest import mock
 
 import library_import
+from audio_fixtures import fixture_bytes
 from library_import import LibraryImportError, import_to_library
+from mutagen.flac import FLAC
 
 
 class LibraryImportTests(unittest.TestCase):
@@ -98,6 +100,29 @@ class LibraryImportTests(unittest.TestCase):
         self.assertFalse(self.source.exists())
         self.assertEqual(destination.read_bytes(), b"tagged-audio")
         self.assertEqual(sorted(path.name for path in destination.parent.iterdir()), [destination.name])
+
+    def test_real_flac_is_tagged_and_moved_by_import_to_library(self):
+        self.source.write_bytes(fixture_bytes(".flac"))
+        destination = import_to_library(self.source, self.meta, self.library)
+        expected = self.library / "Album Artist/2020 - Album/03 Song.flac"
+        self.assertEqual(destination, expected)
+        self.assertFalse(self.source.exists())
+        tags = FLAC(destination)
+        self.assertEqual(tags["title"], ["Song"])
+        self.assertEqual(tags["album"], ["Album"])
+        self.assertEqual(tags["albumartist"], ["Album Artist"])
+        self.assertEqual(tags["tracknumber"], ["3"])
+        self.assertEqual(tags["date"], ["2020-05-01"])
+
+    def test_symlinked_library_directory_cannot_escape_root(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (self.library / "Album Artist").symlink_to(outside, target_is_directory=True)
+        with mock.patch.object(library_import, "write_tags", side_effect=lambda path, meta: None):
+            with self.assertRaises(LibraryImportError):
+                import_to_library(self.source, self.meta, self.library)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.source.read_bytes(), b"audio-bytes")
 
     def test_unsafe_metadata_cannot_escape_library_root(self):
         self.meta["album"] = None

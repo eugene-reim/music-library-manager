@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from library_contract import (
     PathContractError,
@@ -66,6 +67,25 @@ class LibraryPathContractTests(unittest.TestCase):
         self.assertEqual(validate_library_path(valid, self.meta()), valid)
         with self.assertRaises(PathContractError):
             validate_library_path("Wrong/Path/Song.flac", self.meta())
+
+    def test_long_non_latin_components_fit_byte_limit_without_trailing_punctuation(self):
+        long_name = ("Ж" * 200) + " ."
+        path = build_library_path(
+            self.meta(albumartist=long_name, album=long_name, title=long_name),
+            ".flac",
+        )
+        for component in path.split("/"):
+            self.assertLessEqual(len(component.encode("utf-8")), 255)
+            self.assertNotIn(component, {"", ".", ".."})
+            self.assertFalse(component.endswith((".", " ")))
+        self.assertTrue(Path(path).stem.endswith("Ж"))
+
+    def test_compilation_flag_accepts_explicit_strings_and_various_artists(self):
+        from library_contract import is_compilation
+
+        self.assertTrue(is_compilation(self.meta(compilation="true")))
+        self.assertFalse(is_compilation(self.meta(compilation="false")))
+        self.assertTrue(is_compilation(self.meta(compilation=False, albumartist="Various Artists")))
 
     def test_replacement_path_preserves_folder_and_stem(self):
         old = "Album Artist/2020 - Album/03 Song.mp3"
