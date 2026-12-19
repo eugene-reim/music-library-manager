@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -418,13 +418,15 @@ CREATE TABLE IF NOT EXISTS files (
     source_type TEXT,
     source_url TEXT,
     imported_at TEXT NOT NULL,
-    replaced_by_file_id INTEGER REFERENCES files(id)
+    replaced_by_file_id INTEGER REFERENCES files(id),
+    revision INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_files_recording ON files(recording_id);
 CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY,
-    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    file_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
+    quality_upgrade_id INTEGER REFERENCES quality_upgrades(id) ON DELETE CASCADE,
     url TEXT,
     kind TEXT,
     notes TEXT,
@@ -438,6 +440,8 @@ CREATE TABLE IF NOT EXISTS quality_upgrades (
     status TEXT NOT NULL DEFAULT 'pending',
     note TEXT,
     created_at TEXT NOT NULL,
+    candidate_file_id INTEGER REFERENCES files(id),
+    revision INTEGER NOT NULL DEFAULT 1,
     UNIQUE(recording_id, current_file_id)
 );
 CREATE TABLE IF NOT EXISTS review_queue (
@@ -453,7 +457,8 @@ CREATE TABLE IF NOT EXISTS review_queue (
     status TEXT NOT NULL DEFAULT 'pending',
     created_at TEXT NOT NULL,
     resolved_at TEXT,
-    resolution_note TEXT
+    resolution_note TEXT,
+    revision INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS import_history (
     id INTEGER PRIMARY KEY,
@@ -619,7 +624,26 @@ class CatalogDB:
         row = self.conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
         return int(row["value"]) if row and str(row["value"]).isdigit() else 0
 
+    def _ensure_columns(self):
+        additions = {
+            "files": {"revision": "revision INTEGER NOT NULL DEFAULT 1"},
+            "review_queue": {"revision": "revision INTEGER NOT NULL DEFAULT 1"},
+            "quality_upgrades": {
+                "candidate_file_id": "candidate_file_id INTEGER REFERENCES files(id)",
+                "revision": "revision INTEGER NOT NULL DEFAULT 1",
+            },
+            "sources": {
+                "quality_upgrade_id": "quality_upgrade_id INTEGER REFERENCES quality_upgrades(id) ON DELETE CASCADE",
+            },
+        }
+        for table, columns in additions.items():
+            existing = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            for name, ddl in columns.items():
+                if name not in existing:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
     def migrate(self):
+        self._ensure_columns()
         version = self._schema_version()
         if version == 0:
             self.conn.executescript(YANDEX_PLAYLIST_SCHEMA)
