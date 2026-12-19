@@ -6,6 +6,7 @@ import unicodedata
 from datetime import datetime, timezone
 
 import numpy as np
+from duplicate_service import compare_fingerprints  # noqa: F401
 
 SCHEMA_VERSION = 2
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
@@ -259,48 +260,6 @@ def quality_info(stream):
 
 def fingerprint_from_raw(raw):
     return np.frombuffer(raw, dtype="<u4")
-
-
-def compare_fingerprints(left, right, max_offset=160, coarse_step=4):
-    if len(left) == 0 or len(right) == 0:
-        return None
-    if min(len(left), len(right)) / max(len(left), len(right)) < 0.64:
-        return None
-    best = None
-    for offset in range(-max_offset, max_offset + 1, coarse_step):
-        start = max(0, -offset)
-        end = min(len(left), len(right) - offset)
-        length = end - start
-        if length < max(100, 0.65 * min(len(left), len(right))):
-            continue
-        similarity = 1.0 - float(np.bitwise_count(left[start:end:5] ^ right[start + offset:end + offset:5]).mean()) / 32.0
-        candidate = (similarity, -abs(offset))
-        if best is None or candidate > best[0]:
-            best = (candidate, offset)
-    if best is None or best[0][0] < 0.72:
-        return None
-    coarse_offset = best[1]
-    final = None
-    for offset in range(coarse_offset - coarse_step, coarse_offset + coarse_step + 1):
-        start = max(0, -offset)
-        end = min(len(left), len(right) - offset)
-        length = end - start
-        if length < max(100, 0.65 * min(len(left), len(right))):
-            continue
-        similarity = 1.0 - float(np.bitwise_count(left[start:end] ^ right[start + offset:end + offset]).mean()) / 32.0
-        coverage = length / max(len(left), len(right))
-        score = similarity - 0.075 * (1.0 - coverage)
-        if final is None or score > final[0]:
-            final = (score, similarity, coverage, offset, length)
-    if final is None:
-        return None
-    return {
-        "score": final[0],
-        "similarity": final[1],
-        "coverage": final[2],
-        "offset_frames": final[3],
-        "overlap_frames": final[4],
-    }
 
 
 def release_allowed(release):
