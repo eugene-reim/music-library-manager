@@ -22,6 +22,7 @@
 - Version classification and protected variants: context-aware English/Russian classifier, canonical base-title/primary-artist/type/flags version key shared by catalog and worker, and `review_similar_version`/`review_version_collision` details with both existing and incoming candidates while active files stay untouched.
 - Duplicate detection service: configurable Chromaprint thresholds and offset search, exact/acoustic/similar-version policies, persistent `duplicate_checks` results via Alembic revision `0003_duplicate_checks`, and `--recompute-duplicates` for existing active records.
 - Quality passport and upgrade queue: validated ranks for 24-bit/16-bit Lossless and 320/lower Lossy, Lossy import candidates with linked sources, idempotent `--scan-quality`, explicit replacement preserving recording/version/history with `import_history` audit, and no transcoding or metadata inflation paths.
+- Import review workflow API and worker: Alembic revision `0004_review_workflow` adds jobs/attempts/events/idempotency/audit tables; `/api/v1/reviews` list/detail/approve/reject/requeue with idempotency keys, If-Match revisions and problem+json errors; `worker/review_worker.py` atomically claims jobs, safely moves quarantine files to inbox, enforces stale/duplicate conflict handling and writes audit/history events.
 
 ## Where runtime data lives
 
@@ -48,4 +49,4 @@ The repository contains only source code, tests and documentation. At repository
 
 ## Immediate goal
 
-Continue the product foundation: approve and apply the prepared runtime services and catalog schema migrations to the existing `media` Compose project after a verified backup, then continue with the import review workflow API (#12).
+Continue the product foundation: approve and apply the prepared runtime services and catalog schema migrations to the existing `media` Compose project after a verified backup, then continue with metadata validation and path/tag contract (#13).

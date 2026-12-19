@@ -1,0 +1,343 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from catalog_core import CatalogDB
+from review_worker import claim_review_job, process_review_job
+
+STAMP = "2026-01-01T00:00:00+00:00"
+
+
+class ReviewWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.inbox = root / "inbox"
+        self.quarantine = root / "quarantine"
+        self.inbox.mkdir()
+        (self.quarantine / "metadata_review").mkdir(parents=True)
+        self.db = CatalogDB(root / "catalog.sqlite3")
+        self.addCleanup(self.db.close)
+        self.review_id = 1
+
+    def seed_review(self, review_id=1, *, status="pending", revision=1, sha256="sha-1"):
+        source = self.quarantine / "metadata_review" / f"song-{review_id}.mp3"
+        source.write_bytes(b"audio-bytes")
+        self.db.conn.execute(
+            "INSERT INTO review_queue(id, inbox_path, quarantined_path, sha256, title, artist, album, "
+            "reason, details_json, status, created_at, revision) VALUES("
+            ":id, :inbox, :quarantined, :sha, 'Song', 'Artist', 'Album', 'metadata_review', '{}', :status, :created, :revision)",
+            {
+                "id": review_id,
+                "inbox": f"inbox/song-{review_id}.mp3",
+                "quarantined": str(source),
+                "sha": sha256,
+                "status": status,
+                "created": STAMP,
+                "revision": revision,
+            },
+        )
+        self.db.conn.commit()
+        return source
+
+    def queue_job(self, job_id, action, *, review_id=None, revision=1, metadata=None, note=None):
+        review_id = review_id or self.review_id
+        payload = {"review_id": review_id, "action": action, "expected_revision": revision}
+        if action == "approve":
+            payload["metadata"] = metadata or {"artist": "Artist", "title": "Song", "album": "Album"}
+        if action == "reject":
+            payload["note"] = note or "not needed"
+        self.db.conn.execute(
+            "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
+            "revision, created_at, updated_at) VALUES(:id, 'review.apply', 'queued', :payload, :review_id, "
+            "'review', :entity, :revision, :created, :updated)",
+            {
+                "id": job_id,
+                "payload": json.dumps(payload, ensure_ascii=False),
+                "review_id": review_id,
+                "entity": str(review_id),
+                "revision": revision,
+                "created": STAMP,
+                "updated": STAMP,
+            },
+        )
+        self.db.conn.commit()
+        return payload
+
+    def test_approve_moves_file_saves_override_audits_and_enqueues_ingest(self):
+        source = self.seed_review()
+        self.queue_job("job-approve", "approve", metadata={"artist": "Artist", "title": "Song", "album": "Album", "track": 3})
+        job = claim_review_job(self.db, worker_id="worker-a")
+        self.assertEqual(job["id"], "job-approve")
+        result = process_review_job(self.db, "job-approve", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        destination = self.inbox / source.name
+        self.assertEqual(destination.read_bytes(), b"audio-bytes")
+        self.assertFalse(source.exists())
+        review = self.db.conn.execute("SELECT * FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual(review["status"], "queued")
+        self.assertEqual(review["revision"], 2)
+        self.assertIn("inbox/", review["resolution_note"])
+        override = self.db.conn.execute("SELECT * FROM manual_overrides WHERE sha256='sha-1'").fetchone()
+        self.assertEqual(json.loads(override["metadata_json"])["track"], 3)
+        self.assertEqual(override["review_id"], 1)
+        history = self.db.conn.execute("SELECT * FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "review_approved")
+        self.assertEqual(history["review_id"], 1)
+        job_row = self.db.conn.execute("SELECT * FROM jobs WHERE id='job-approve'").fetchone()
+        self.assertEqual(job_row["status"], "succeeded")
+        self.assertEqual(job_row["attempt_count"], 1)
+        ingest = self.db.conn.execute("SELECT * FROM jobs WHERE type='ingest.process'").fetchone()
+        self.assertEqual(ingest["status"], "queued")
+        self.assertIn(destination.name, ingest["payload_json"])
+        attempt = self.db.conn.execute("SELECT * FROM job_attempts WHERE job_id='job-approve'").fetchone()
+        self.assertEqual(attempt["status"], "succeeded")
+        events = [row["event"] for row in self.db.conn.execute("SELECT event FROM job_events WHERE job_id='job-approve' ORDER BY id")]
+        self.assertEqual(events, ["claimed", "move_intent", "completed"])
+        audit = self.db.conn.execute("SELECT * FROM audit_events ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(audit["action"], "review.approve")
+        self.assertEqual(audit["actor_type"], "worker")
+        self.assertEqual(audit["outcome"], "succeeded")
+
+    def test_reject_closes_review_without_deleting_or_moving_file(self):
+        source = self.seed_review()
+        self.queue_job("job-reject", "reject", note="wrong version")
+        claim_review_job(self.db, worker_id="worker-a")
+        result = process_review_job(self.db, "job-reject", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertTrue(source.is_file())
+        self.assertEqual(list(self.inbox.iterdir()), [])
+        review = self.db.conn.execute("SELECT * FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual(review["status"], "rejected")
+        self.assertEqual(review["revision"], 2)
+        self.assertEqual(review["resolution_note"], "wrong version")
+        self.assertIsNotNone(review["resolved_at"])
+        history = self.db.conn.execute("SELECT * FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "review_rejected")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 0)
+
+    def test_requeue_removes_override_moves_file_and_enqueues_ingest(self):
+        source = self.seed_review()
+        self.db.save_override("sha-1", 1, {"artist": "Old", "title": "Old"})
+        self.queue_job("job-requeue", "requeue")
+        claim_review_job(self.db, worker_id="worker-a")
+        result = process_review_job(self.db, "job-requeue", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertTrue((self.inbox / source.name).is_file())
+        self.assertFalse(source.exists())
+        self.assertIsNone(self.db.get_override("sha-1"))
+        review = self.db.conn.execute("SELECT * FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual((review["status"], review["revision"]), ("queued", 2))
+        history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "review_requeued_auto")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 1)
+
+    def test_concurrent_claims_only_one_worker_gets_the_job(self):
+        self.seed_review()
+        self.queue_job("job-1", "approve")
+        second_db = CatalogDB(Path(self.tmp.name) / "catalog.sqlite3")
+        try:
+            first = claim_review_job(self.db, worker_id="worker-a")
+            second = claim_review_job(second_db, worker_id="worker-b")
+        finally:
+            second_db.close()
+        self.assertIsNotNone(first)
+        self.assertIsNone(second)
+        job = self.db.conn.execute("SELECT status, worker_id, attempt_count FROM jobs WHERE id='job-1'").fetchone()
+        self.assertEqual((job["status"], job["worker_id"], job["attempt_count"]), ("running", "worker-a", 1))
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM job_attempts WHERE job_id='job-1'").fetchone()[0], 1)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM job_events WHERE job_id='job-1' AND event='claimed'").fetchone()[0], 1)
+
+    def test_duplicate_or_stale_job_fails_without_second_file_move(self):
+        source = self.seed_review()
+        self.queue_job("job-first", "approve")
+        claim_review_job(self.db, worker_id="worker-a")
+        first = process_review_job(self.db, "job-first", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(first["status"], "succeeded")
+        self.queue_job("job-second", "approve", revision=1)
+        claim_review_job(self.db, worker_id="worker-b")
+        second = process_review_job(self.db, "job-second", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(second["status"], "failed_terminal")
+        self.assertEqual(second["error_code"], "stale_revision")
+        self.assertEqual(len(list(self.inbox.iterdir())), 1)
+        self.assertFalse(source.exists())
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history WHERE outcome='review_approved'").fetchone()[0], 1)
+        job2 = self.db.conn.execute("SELECT status, error_code FROM jobs WHERE id='job-second'").fetchone()
+        self.assertEqual((job2["status"], job2["error_code"]), ("failed_terminal", "stale_revision"))
+        attempts = self.db.conn.execute("SELECT status FROM job_attempts WHERE job_id='job-second'").fetchone()
+        self.assertEqual(attempts["status"], "failed_terminal")
+
+
+    def test_same_basename_reviews_do_not_overwrite_each_other(self):
+        first_source = self.seed_review(1, sha256="sha-1")
+        second_dir = self.quarantine / "metadata_review"
+        second_source = second_dir / "song-2.mp3"
+        second_source.write_bytes(b"audio-two")
+        self.db.conn.execute(
+            "INSERT INTO review_queue(id, inbox_path, quarantined_path, sha256, title, artist, album, "
+            "reason, details_json, status, created_at, revision) VALUES("
+            "2, 'inbox/song-2.mp3', :quarantined, 'sha-2', 'Song', 'Artist', 'Album', 'metadata_review', '{}', "
+            "'pending', :created, 1)",
+            {"quarantined": str(second_source), "created": STAMP},
+        )
+        self.db.conn.commit()
+        first_source = first_dir = self.quarantine / "first"
+        first_dir.mkdir()
+        first_source = first_dir / "same.mp3"
+        first_source.write_bytes(b"audio-one")
+        self.db.conn.execute("UPDATE review_queue SET quarantined_path=? WHERE id=1", (str(first_source),))
+        self.db.conn.execute("UPDATE review_queue SET quarantined_path=? WHERE id=2", (str(second_source.with_name("same.mp3")),))
+        second_source.with_name("same.mp3").write_bytes(b"audio-two")
+        second_source.unlink()
+        self.db.conn.commit()
+        self.queue_job("job-a", "approve", review_id=1)
+        self.queue_job("job-b", "approve", review_id=2)
+        claim_review_job(self.db, worker_id="worker-a")
+        first = process_review_job(self.db, "job-a", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        claim_review_job(self.db, worker_id="worker-b")
+        second = process_review_job(self.db, "job-b", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(first["status"], "succeeded")
+        self.assertEqual(second["status"], "succeeded")
+        files = sorted(path.read_bytes() for path in self.inbox.iterdir())
+        self.assertEqual(files, [b"audio-one", b"audio-two"])
+        self.assertEqual(len(list(self.inbox.iterdir())), 2)
+
+    def test_missing_file_marks_review_failed_and_errors_have_no_absolute_paths(self):
+        source = self.seed_review()
+        source.unlink()
+        self.queue_job("job-missing", "approve")
+        claim_review_job(self.db, worker_id="worker-a")
+        result = process_review_job(self.db, "job-missing", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "failed_terminal")
+        self.assertEqual(result["error_code"], "file_missing")
+        review = self.db.conn.execute("SELECT status, revision FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual(review["status"], "failed")
+        self.assertGreater(review["revision"], 1)
+        history = self.db.conn.execute("SELECT outcome, quarantined_path FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "review_failed")
+        self.assertFalse(str(history["quarantined_path"]).startswith("/"))
+        job = self.db.conn.execute("SELECT error_summary FROM jobs WHERE id='job-missing'").fetchone()
+        self.assertNotIn(str(self.quarantine), job["error_summary"])
+        self.assertNotIn("/tmp", job["error_summary"])
+        events = [row["event"] for row in self.db.conn.execute("SELECT event FROM job_events WHERE job_id='job-missing' ORDER BY id")]
+        self.assertEqual(events, ["claimed", "failed"])
+        audit = self.db.conn.execute("SELECT action, outcome FROM audit_events ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual((audit["action"], audit["outcome"]), ("review.approve", "failed"))
+
+    def test_malformed_payload_fails_terminally_without_crashing_worker(self):
+        self.seed_review()
+        self.db.conn.execute(
+            "INSERT INTO jobs(id, type, status, payload_json, review_id, entity_type, entity_id, "
+            "created_at, updated_at) VALUES('job-bad', 'review.apply', 'queued', '{not json', 1, 'review', '1', ?, ?)",
+            (STAMP, STAMP),
+        )
+        self.db.conn.commit()
+        claim_review_job(self.db, worker_id="worker-a")
+        result = process_review_job(self.db, "job-bad", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "failed_terminal")
+        self.assertEqual(result["error_code"], "invalid_job_payload")
+        job = self.db.conn.execute("SELECT status, error_code FROM jobs WHERE id='job-bad'").fetchone()
+        self.assertEqual((job["status"], job["error_code"]), ("failed_terminal", "invalid_job_payload"))
+        self.seed_review(2)
+        self.queue_job("job-bad2", "approve", review_id=2)
+        self.db.conn.execute("UPDATE jobs SET payload_json=? WHERE id='job-bad2'", (json.dumps({"review_id": 2, "action": "approve", "metadata": {"artist": "A", "title": "T"}}),))
+        self.db.conn.commit()
+        claim_review_job(self.db, worker_id="worker-b")
+        result2 = process_review_job(self.db, "job-bad2", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result2["status"], "failed_terminal")
+        self.assertEqual(result2["error_code"], "invalid_job_payload")
+
+
+
+    def test_reconcile_finalizes_job_after_crash_between_move_and_db_update(self):
+        from review_worker import reconcile_review_jobs
+
+        source = self.seed_review()
+        self.queue_job("job-crash", "approve")
+        claim_review_job(self.db, worker_id="worker-a")
+        destination = self.inbox / source.name
+        self.db.conn.execute(
+            "UPDATE review_queue SET status='queued', revision=2, resolution_note='applying review decision' WHERE id=1"
+        )
+        intent = {"step": "moving", "review_id": 1, "action": "approve", "revision": 2, "destination": destination.name}
+        self.db.conn.execute(
+            "UPDATE jobs SET result_json=? WHERE id='job-crash'",
+            (json.dumps(intent),),
+        )
+        self.db.conn.commit()
+        source.replace(destination)
+        results = reconcile_review_jobs(self.db, inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["status"], "succeeded")
+        job = self.db.conn.execute("SELECT status FROM jobs WHERE id='job-crash'").fetchone()
+        self.assertEqual(job["status"], "succeeded")
+        history = self.db.conn.execute("SELECT outcome FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["outcome"], "review_approved")
+        self.assertIsNotNone(self.db.get_override("sha-1"))
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 1)
+
+
+    def test_failed_history_inbox_path_is_logical_and_missing_sha_is_computed_before_move(self):
+        import hashlib
+
+        self.seed_review(sha256="")
+        self.db.conn.execute("UPDATE review_queue SET inbox_path=? WHERE id=1", ("/home/secret/inbox/song-1.mp3",))
+        self.db.conn.commit()
+        self.queue_job("job-sha", "approve")
+        claim_review_job(self.db, worker_id="worker-a")
+        result = process_review_job(self.db, "job-sha", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        expected = hashlib.sha256(b"audio-bytes").hexdigest()
+        override = self.db.conn.execute("SELECT sha256 FROM manual_overrides").fetchone()
+        self.assertEqual(override["sha256"], expected)
+        history = self.db.conn.execute("SELECT inbox_path, sha256 FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["inbox_path"], "inbox/song-1.mp3")
+        self.assertEqual(history["sha256"], expected)
+
+        source2 = self.seed_review(2, sha256="sha-2")
+        source2.unlink()
+        self.db.conn.execute("UPDATE review_queue SET inbox_path=? WHERE id=2", ("/home/secret/inbox/song-2.mp3",))
+        self.db.conn.commit()
+        self.queue_job("job-fail", "approve", review_id=2)
+        claim_review_job(self.db, worker_id="worker-b")
+        process_review_job(self.db, "job-fail", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        failed_history = self.db.conn.execute("SELECT inbox_path FROM import_history WHERE outcome='review_failed'").fetchone()
+        self.assertEqual(failed_history["inbox_path"], "inbox/song-2.mp3")
+
+    def test_reserved_destination_from_running_job_prevents_same_basename_collision(self):
+        self.seed_review(1)
+        self.seed_review(2)
+        first_dir = self.quarantine / "first"
+        second_dir = self.quarantine / "second"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        first_source = first_dir / "same.mp3"
+        second_source = second_dir / "same.mp3"
+        first_source.write_bytes(b"audio-one")
+        second_source.write_bytes(b"audio-two")
+        self.db.conn.execute("UPDATE review_queue SET quarantined_path=? WHERE id=1", (str(first_source),))
+        self.db.conn.execute("UPDATE review_queue SET quarantined_path=? WHERE id=2", (str(second_source),))
+        self.db.conn.commit()
+        self.queue_job("job-a", "approve", review_id=1)
+        self.queue_job("job-b", "approve", review_id=2)
+        claim_review_job(self.db, worker_id="worker-a")
+        claim_review_job(self.db, worker_id="worker-b")
+        self.db.conn.execute("UPDATE review_queue SET status='queued', revision=2 WHERE id=1")
+        self.db.conn.execute(
+            "UPDATE jobs SET result_json=? WHERE id='job-a'",
+            (json.dumps({"step": "moving", "destination": "same.mp3", "review_id": 1, "action": "approve", "revision": 2}),),
+        )
+        self.db.conn.commit()
+        result = process_review_job(self.db, "job-b", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        moved_names = [path.name for path in self.inbox.iterdir()]
+        self.assertEqual(len(moved_names), 1)
+        self.assertNotEqual(moved_names[0], "same.mp3")
+        first_source.rename(self.inbox / "same.mp3")
+        self.assertEqual(sorted(path.read_bytes() for path in self.inbox.iterdir()), [b"audio-one", b"audio-two"])
+
+
+if __name__ == "__main__":
+    unittest.main()

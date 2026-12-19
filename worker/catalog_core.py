@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -519,6 +519,92 @@ CREATE INDEX IF NOT EXISTS idx_duplicate_checks_source
     ON duplicate_checks(source);
 CREATE INDEX IF NOT EXISTS idx_duplicate_checks_checked_at
     ON duplicate_checks(checked_at);
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (
+        status IN ('queued', 'running', 'succeeded', 'failed_retryable', 'failed_terminal', 'cancelled')
+    ),
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT,
+    review_id INTEGER REFERENCES review_queue(id),
+    sync_item_id INTEGER,
+    quality_upgrade_id INTEGER,
+    entity_type TEXT,
+    entity_id TEXT,
+    revision INTEGER,
+    idempotency_key TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    worker_id TEXT,
+    lease_until TEXT,
+    next_run_at TEXT,
+    error_code TEXT,
+    error_summary TEXT,
+    retry_of_job_id TEXT REFERENCES jobs(id),
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS idx_jobs_type_status ON jobs(type, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_review ON jobs(review_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_review_apply ON jobs(review_id)
+    WHERE type='review.apply' AND status IN ('queued', 'running');
+CREATE TABLE IF NOT EXISTS job_attempts (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    attempt_number INTEGER NOT NULL,
+    worker_id TEXT,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    error_summary TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    lease_until TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_job_attempts_job ON job_attempts(job_id);
+CREATE TABLE IF NOT EXISTS job_events (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    event TEXT NOT NULL,
+    from_status TEXT,
+    to_status TEXT,
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id);
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    key TEXT NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    actor_id TEXT NOT NULL DEFAULT 'local_operator',
+    body_hash TEXT NOT NULL,
+    response_status INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    job_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (key, method, path, actor_id)
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_job ON idempotency_keys(job_id);
+CREATE TABLE IF NOT EXISTS audit_events (
+    id INTEGER PRIMARY KEY,
+    occurred_at TEXT NOT NULL,
+    actor_type TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_type TEXT,
+    entity_id TEXT,
+    request_id TEXT,
+    job_id TEXT,
+    outcome TEXT NOT NULL,
+    safe_details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_events(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_audit_occurred ON audit_events(occurred_at);
+CREATE INDEX IF NOT EXISTS idx_audit_job ON audit_events(job_id);
 """
 
 YANDEX_PLAYLIST_SCHEMA = """
