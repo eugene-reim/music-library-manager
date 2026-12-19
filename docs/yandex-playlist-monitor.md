@@ -1,6 +1,6 @@
 # Yandex Music Playlist Monitor
 
-The playlist monitor polls one or more configured Yandex Music playlists with a user-authorized OAuth Device Flow token. It records playlist changes in the catalog SQLite database and performs one-way acquisition of newly added tracks into `inbox` for the existing import worker. It uses the shared client in `worker/yandex_music_client.py`; see [yandex-music-client.md](yandex-music-client.md) for token sources, masking, retry rules and typed authorization/favorites/track/album methods.
+The playlist monitor polls one or more configured Yandex Music playlists with a user-authorized OAuth Device Flow token. It records playlist changes in the catalog SQLite database and performs one-way acquisition of newly added tracks into `inbox` for the existing import worker. It uses the shared client in `worker/yandex_music_client.py`; see [yandex-music-client.md](yandex-music-client.md) for token sources, masking, retry rules and typed authorization/favorites/track/album methods. For the separate favorites snapshot/diff engine and its CLI, see [yandex-favorites.md](yandex-favorites.md).
 
 ## Security and access boundaries
 
@@ -74,3 +74,5 @@ python3 worker/yandex_playlist_monitor.py run \
 ## Limits and follow-up
 
 The monitor is a standalone worker module in this stage. It places complete files into `inbox`; the existing catalog watcher still performs audio validation, fingerprinting, metadata matching, duplicate review and library import. Scheduling it as a product service in the existing `media` Compose project is tracked separately and must not run on the homelab server without an approved deployment plan.
+
+The favorites snapshot/diff engine is also standalone in this stage. Favorites matching (#17), missing-track acquisition (#18) and API/job scheduler integration (#19) are not implemented yet; see [yandex-favorites.md](yandex-favorites.md).

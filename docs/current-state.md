@@ -14,6 +14,7 @@
 - Batch bulk import through `bulk_import.py` and `run_bulk_all.py`.
 - Standalone Yandex Music playlist monitor CLI with OAuth Device Flow, playlist diffs and one-way acquisition into `inbox`.
 - Shared in-house Yandex Music client: typed authorization state, favorites, tracks, albums and download info; token loading from external file or environment with repr/log masking; bounded retries with Retry-After seconds/HTTP-date support; local-mock tests without real tokens. See [yandex-music-client.md](yandex-music-client.md).
+- Yandex Music favorites snapshot/diff engine: `worker/yandex_favorites.py` persists atomic favorites snapshots and added/removed/re-added/renamed diffs in `sync_run`/`sync_item`, fences finalization against stale recovery, allows one active refresh per connection, and provides manual `refresh` and scheduled `run` CLI commands; migration `0006_favorites_snapshot` and worker schema v7 add trigger/diff columns and active-favorites indexes. See [yandex-favorites.md](yandex-favorites.md).
 - Initial `backend` package: FastAPI app factory, Pydantic settings, SQLAlchemy 2/Alembic baseline, SQLite WAL configuration and typed health, meta and artists skeleton endpoints.
 - Initial `frontend` package: Svelte 5/SvelteKit static SPA with Tailwind/shadcn-svelte tokens, theme toggle, navigation shell, typed API client, TanStack Svelte Query and FastAPI static serving.
 - Container runtime artifacts: one multi-stage Docker image with web/API and worker entrypoints, the `deploy/compose.media.yml` fragment under opt-in profiles, and deployment/rollback documentation. Live host Compose changes are not applied yet.
@@ -46,6 +47,7 @@ The repository contains only source code, tests and documentation. At repository
 - New cover art is not downloaded from the internet yet.
 - The web interface has its SvelteKit foundation and navigation shell; full library, review, quality and Yandex screens are not implemented yet.
 - The playlist monitor is currently a standalone worker CLI and is not yet scheduled as a service in the `media` Compose project.
+- Yandex Music favorites matching (#17), missing-track acquisition (#18) and API/job scheduler integration (#19) are not implemented yet; the favorites `refresh`/`run` CLI is standalone and not scheduled in Compose. See [yandex-favorites.md](yandex-favorites.md).
 - The backend implements health, meta, artists and review endpoints; full library, quality and sync APIs are future work.
 - The job runtime supports `review.apply` and `ingest.process` only; full `/api/v1/jobs` list/detail and manual retry endpoints, `quality.apply`, `quality.scan` and Yandex sync job handlers are future work. The worker runs as a single process under `catalog-worker.lock`.
 - The current SQLite schema is a foundation for migration to the new model, not the final product schema.

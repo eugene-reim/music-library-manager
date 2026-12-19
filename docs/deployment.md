@@ -142,6 +142,8 @@ Set these in the shell or in a git-ignored `.env` next to `/opt/docker/media/com
 
 The web service mounts only `database`. The worker mounts `inbox`, `library`, `quarantine`, `database` and `config`. The worker also acquires `catalog-worker.lock` in the config directory, registers its heartbeat row, starts the heartbeat thread and marks the row `stopped` on SIGTERM or SIGINT. See [job-runtime.md](job-runtime.md) for retry and recovery rules.
 
+The standalone favorites snapshot CLI reads `YANDEX_FAVORITES_SYNC_INTERVAL_SECONDS` (default `3600`), `YANDEX_FAVORITES_RUN_STALE_SECONDS` (default `1800`), `YANDEX_FAVORITES_CONNECTION_ID` (default `default`) and the shared Yandex Music token source variables. The favorites CLI and scheduled loop are not yet wired into the Compose worker service; see [yandex-favorites.md](yandex-favorites.md).
+
 ## Migrations
 
 Run migrations explicitly after a database backup:
@@ -151,7 +153,7 @@ docker compose -f /opt/docker/media/compose.yml \
   --profile mlm run --rm music-library-web alembic upgrade head
 ```
 
-Verify against a copy of the existing database first. The initial baseline migration adopts a compatible existing `artists` table and rejects incompatible tables. Revision `0005_worker_runtime` adds `worker_heartbeats`, cancels duplicate active legacy `ingest.process` rows sharing an `entity_id` (keeping the oldest and recording a safe `migration_duplicate` error) and creates the unique active ingest snapshot index; back up the catalog database before applying it.
+Verify against a copy of the existing database first. The initial baseline migration adopts a compatible existing `artists` table and rejects incompatible tables. Revision `0005_worker_runtime` adds `worker_heartbeats`, cancels duplicate active legacy `ingest.process` rows sharing an `entity_id` (keeping the oldest and recording a safe `migration_duplicate` error) and creates the unique active ingest snapshot index; back up the catalog database before applying it. Revision `0006_favorites_snapshot` revises `0005_worker_runtime`, adds `sync_run.trigger_type` and `sync_run.diff_json`, the partial unique index `uq_sync_run_active_favorites` for one running favorites refresh per connection and `idx_sync_run_favorites`, and raises worker schema to v7. It preserves existing sync rows and never touches local audio files; back up and verify the catalog database before applying it. See [yandex-favorites.md](yandex-favorites.md).
 
 ## Logs and health
 

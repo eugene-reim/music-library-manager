@@ -1,6 +1,6 @@
 # Yandex Music Client
 
-`worker/yandex_music_client.py` is the shared in-house Yandex Music client. It uses only the Python standard library and authorized Yandex Music APIs, with no dependency on `yandex-music-downloader`. It powers the playlist monitor and provides the typed operations needed by future favorites synchronization jobs.
+`worker/yandex_music_client.py` is the shared in-house Yandex Music client. It uses only the Python standard library and authorized Yandex Music APIs, with no dependency on `yandex-music-downloader`. It powers the playlist monitor and the favorites snapshot/diff engine in `worker/yandex_favorites.py` (see [yandex-favorites.md](yandex-favorites.md)) and provides the typed operations needed by future favorites synchronization jobs.
 
 ## Typed API
 
@@ -24,6 +24,8 @@ Missing/invalid `uid` or malformed account shape raises `YandexProtocolError`. `
 - calls `GET /users/{uid}/likes/tracks` once as the complete favorites list, without pagination parameters;
 - accepts the result list, `{"tracks": [...]}` or `{"library": {"tracks": [...]}}` shapes;
 - enriches short entries through the batch `/tracks` endpoint, preserves first-seen order, deduplicates by canonical track key and keeps unavailable entries as placeholders.
+
+The favorites snapshot engine consumes this method and stores normalized metadata, hashes and diffs in `sync_run`/`sync_item`; see [yandex-favorites.md](yandex-favorites.md) for snapshot rules, interruption fencing and CLI usage.
 
 ### Tracks and albums
 
@@ -88,4 +90,4 @@ Future sync jobs can read `.retry_after` instead of reimplementing header parsin
 
 ## Tests
 
-`worker/test_yandex_music_client.py` covers token file/env precedence and permissions, repr/redaction safety, OAuth Device Flow, playlist normalization compatibility, account status shapes, favorites shapes/enrichment/dedup/placeholders, track and album chunking/order/validation, malformed responses, download selection/URL validation and retry/rate-limit behavior with `Retry-After` seconds and HTTP dates. Playlist monitor compatibility remains covered by `worker/test_yandex_playlist.py` and `worker/test_yandex_playlist_cli.py`.
+`worker/test_yandex_music_client.py` covers token file/env precedence and permissions, repr/redaction safety, OAuth Device Flow, playlist normalization compatibility, account status shapes, favorites shapes/enrichment/dedup/placeholders, track and album chunking/order/validation, malformed responses, download selection/URL validation and retry/rate-limit behavior with `Retry-After` seconds and HTTP dates. Playlist monitor compatibility remains covered by `worker/test_yandex_playlist.py` and `worker/test_yandex_playlist_cli.py`. Favorites snapshot tests in `worker/test_yandex_favorites.py` use fake clients with typed `Track` objects and mapped client errors.

@@ -27,7 +27,7 @@ inbox
 
 Questionable records, damaged files and duplicates go to `quarantine` and `review_queue`. The current worker remains the sole owner of runtime volumes and the database until a separately approved transition to the new architecture.
 
-The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`), the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI endpoints) and the worker job runtime that persists `ingest.process` and `review.apply` jobs with leases, retries, move-intent reconciliation and heartbeats. Full product API, additional job types, web UI and Compose service wiring are still future work.
+The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`), the Yandex Music favorites snapshot/diff engine (`worker/yandex_favorites.py`, migration `0006_favorites_snapshot` and worker schema v7) for atomic manual and scheduled snapshots without touching local files, the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI endpoints) and the worker job runtime that persists `ingest.process` and `review.apply` jobs with leases, retries, move-intent reconciliation and heartbeats. Favorites matching (#17), missing-track acquisition (#18), API/job scheduler integration (#19), the full product API, web UI and Compose service wiring are still future work; see [yandex-favorites.md](yandex-favorites.md).
 
 ## Target components
 
@@ -97,7 +97,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 - One SQLite file in WAL mode on the `database` volume, with Alembic migrations.
 - Domain tables: `artists`, `works`, `recordings`, `recording_artists`, `releases`, `release_tracks`, `files`, `sources`, `quality_upgrades`, `review_queue`, `import_history`, `manual_overrides`.
-- Operational tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events`, `worker_heartbeats`, `sync_run`, `sync_item`.
+- Operational tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events`, `worker_heartbeats`, `sync_run`, `sync_item`. `sync_run` and `sync_item` store playlist monitor and favorites snapshots; favorites runs use `playlist_uuid = NULL` plus `trigger_type`, `diff_json`, a partial unique index for one running favorites run per connection and `idx_sync_run_favorites` from migration `0006_favorites_snapshot`.
 - Domain tables are owned by worker for writing. Web/API reads them and creates only commands, idempotency keys and audit records.
 - `audit_events` is append-only and is not modified through the API.
 - Transactions are short; external calls and file operations do not hold the SQLite lock.
@@ -153,8 +153,10 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 ### Yandex Music synchronization
 
+Current foundation: `worker/yandex_favorites.py` fetches favorites through the shared client, writes atomic snapshots and added/removed/re-added/renamed diffs to `sync_run`/`sync_item`, recovers stale runs and exposes standalone manual `refresh` and scheduled `run` CLI commands. It never modifies local files. Favorites matching (#17), missing-track acquisition (#18) and API/job scheduler integration (#19) are not implemented yet; see [yandex-favorites.md](yandex-favorites.md). The target flow below covers the remaining steps.
+
 1. The user or a schedule triggers `POST /api/v1/yandex/sync`; the API creates a job.
-2. Worker fetches favorites and metadata through the adapter and creates `sync_run` and `sync_item` records.
+2. Worker fetches favorites and metadata through the adapter and creates `sync_run` and `sync_item` records (snapshot and diff persistence is already implemented; API and job triggering are future work).
 3. Matching uses stable identifiers, ISRC, metadata and fingerprint with a confidence level; uncertain matches go to review.
 4. Missing tracks appear in the interface. For a permitted source the user can request `source.fetch`.
 5. Download goes only into worker staging; the completed file enters `inbox` and goes through the shared pipeline.
