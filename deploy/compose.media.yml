@@ -31,7 +31,7 @@ services:
 
   music-library-worker:
     image: ${MLM_IMAGE:-music-library-manager:0.1.0}
-    profiles: ["mlm"]
+    profiles: ["mlm-worker"]
     command: ["/usr/local/bin/mlm-worker"]
     environment:
       MUSIC_INBOX: /music/inbox
