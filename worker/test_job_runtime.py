@@ -1,13 +1,17 @@
 import json
+import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from catalog_core import CatalogDB
 from job_runtime import (
     DEFAULT_POLICIES,
+    HeartbeatThread,
     RetryableJobError,
     RetryPolicy,
     TerminalJobError,
@@ -16,13 +20,19 @@ from job_runtime import (
     enqueue_ingest_job,
     fail_job,
     finish_job_success,
+    heartbeat_seconds_from_env,
     ingest_snapshot_identity,
     insert_ingest_job,
+    lease_seconds_from_env,
     load_job,
+    mark_worker_stopped,
     parse_retry_after,
     policy_for,
     promote_due_jobs,
     recover_expired_jobs,
+    refresh_worker,
+    register_worker,
+    worker_id_from_env,
 )
 
 STAMP = "2026-01-01T00:00:00+00:00"
@@ -1007,6 +1017,217 @@ class JobRuntimeDatabaseTests(unittest.TestCase):
         self.assertEqual(moving["status"], "running")
         self.assertEqual(moving["lease_until"], _after(60))
         self.assertEqual(self._attempts(moving_id)[-1]["status"], "running")
+
+    def test_worker_env_helpers_use_defaults_and_valid_overrides(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(worker_id_from_env(), "worker-1")
+            self.assertEqual(lease_seconds_from_env(), 900)
+            self.assertEqual(heartbeat_seconds_from_env(), 10)
+        env = {
+            "MUSIC_WORKER_ID": " worker-custom ",
+            "MUSIC_JOB_LEASE_SECONDS": "120",
+            "MUSIC_WORKER_HEARTBEAT_SECONDS": "5",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(worker_id_from_env(), "worker-custom")
+            self.assertEqual(lease_seconds_from_env(), 120)
+            self.assertEqual(heartbeat_seconds_from_env(), 5)
+        invalid = {
+            "MUSIC_WORKER_ID": "   ",
+            "MUSIC_JOB_LEASE_SECONDS": "bad",
+            "MUSIC_WORKER_HEARTBEAT_SECONDS": "0",
+        }
+        with patch.dict(os.environ, invalid, clear=True):
+            self.assertEqual(worker_id_from_env(), "worker-1")
+            self.assertEqual(lease_seconds_from_env(), 900)
+            self.assertEqual(heartbeat_seconds_from_env(), 10)
+
+    def test_register_refresh_and_stop_worker_preserve_last_success(self):
+        register_worker(self.db, "worker-a", now=STAMP)
+        row = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertEqual(row["status"], "idle")
+        self.assertEqual(row["started_at"], STAMP)
+        self.assertEqual(row["heartbeat_at"], STAMP)
+        self.assertEqual(row["updated_at"], STAMP)
+        self.assertIsNone(row["current_job_id"])
+        self.assertIsNone(row["current_job_type"])
+        self.assertIsNone(row["last_success_job_id"])
+        self.assertIsNone(row["last_success_at"])
+
+        first_id = self._enqueue(path="inbox/one.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        self.db.conn.execute("BEGIN IMMEDIATE")
+        finish_job_success(self.db, first_id, "worker-a", {"outcome": "imported"}, now=_after(5))
+        self.db.conn.commit()
+
+        second_id = self._enqueue(path="inbox/two.flac", size=2, mtime_ns=2)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=_after(10))
+        refresh_worker(
+            self.db,
+            "worker-a",
+            status="running",
+            current_job_id=second_id,
+            current_job_type="ingest.process",
+            lease_seconds=60,
+            now=_after(15),
+        )
+        row = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertEqual(row["status"], "running")
+        self.assertEqual(row["current_job_id"], second_id)
+        self.assertEqual(row["current_job_type"], "ingest.process")
+
+        mark_worker_stopped(self.db, "worker-a", now=_after(20))
+        row = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertEqual(row["status"], "stopped")
+        self.assertIsNone(row["current_job_id"])
+        self.assertIsNone(row["current_job_type"])
+        self.assertEqual(row["heartbeat_at"], _after(20))
+        self.assertEqual(row["updated_at"], _after(20))
+        self.assertEqual(row["last_success_job_id"], first_id)
+        self.assertEqual(row["last_success_job_type"], "ingest.process")
+        self.assertEqual(row["last_success_at"], _after(5))
+
+        register_worker(self.db, "worker-a", now=_after(30))
+        row = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertEqual(row["status"], "idle")
+        self.assertIsNone(row["current_job_id"])
+        self.assertIsNone(row["current_job_type"])
+        self.assertEqual(row["started_at"], _after(30))
+        self.assertEqual(row["heartbeat_at"], _after(30))
+        self.assertEqual(row["updated_at"], _after(30))
+        self.assertEqual(row["last_success_job_id"], first_id)
+        self.assertEqual(row["last_success_job_type"], "ingest.process")
+        self.assertEqual(row["last_success_at"], _after(5))
+
+    def test_refresh_worker_renews_only_owned_running_job_and_attempt_lease(self):
+        register_worker(self.db, "worker-a", now=STAMP)
+        register_worker(self.db, "worker-b", now=STAMP)
+        job_a = self._enqueue(path="inbox/a.flac", size=1, mtime_ns=1)
+        job_b = self._enqueue(path="inbox/b.flac", size=1, mtime_ns=2, now=_after(1))
+        self.assertIsNotNone(claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP))
+        self.assertIsNotNone(claim_next_job(self.db, "worker-b", lease_seconds=60, now=STAMP))
+        self.assertEqual(self._job(job_a)["worker_id"], "worker-a")
+        self.assertEqual(self._job(job_b)["worker_id"], "worker-b")
+
+        refresh_worker(
+            self.db,
+            "worker-a",
+            status="running",
+            current_job_id=job_a,
+            current_job_type="ingest.process",
+            lease_seconds=120,
+            now=_after(30),
+        )
+        row_a = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+        ).fetchone()
+        self.assertEqual(row_a["heartbeat_at"], _after(30))
+        self.assertEqual(row_a["updated_at"], _after(30))
+        self.assertEqual(row_a["status"], "running")
+        self.assertEqual(row_a["current_job_id"], job_a)
+        self.assertEqual(row_a["current_job_type"], "ingest.process")
+        self.assertEqual(self._job(job_a)["lease_until"], _after(150))
+        self.assertEqual(self._job(job_a)["updated_at"], _after(30))
+        self.assertEqual(self._attempts(job_a)[-1]["lease_until"], _after(150))
+        self.assertEqual(self._attempts(job_a)[-1]["status"], "running")
+
+        self.assertEqual(self._job(job_b)["lease_until"], _after(60))
+        self.assertEqual(self._attempts(job_b)[-1]["lease_until"], _after(60))
+        row_b = self.db.conn.execute(
+            "SELECT * FROM worker_heartbeats WHERE worker_id='worker-b'"
+        ).fetchone()
+        self.assertEqual(row_b["heartbeat_at"], STAMP)
+        self.assertEqual(row_b["status"], "idle")
+        self.assertIsNone(row_b["current_job_id"])
+
+        refresh_worker(
+            self.db,
+            "worker-a",
+            status="running",
+            current_job_id=job_b,
+            current_job_type="ingest.process",
+            lease_seconds=300,
+            now=_after(40),
+        )
+        self.assertEqual(self._job(job_b)["lease_until"], _after(60))
+        self.assertEqual(self._attempts(job_b)[-1]["lease_until"], _after(60))
+
+    def test_heartbeat_thread_refreshes_lease_and_stops_without_further_writes(self):
+        db_path = str(self.db_path)
+        register_worker(self.db, "worker-a", now=STAMP)
+        job_id = self._enqueue(path="inbox/thread.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        heartbeat = HeartbeatThread(
+            db_path,
+            "worker-a",
+            interval_seconds=0.05,
+            lease_seconds=120,
+        )
+        self.assertTrue(heartbeat.daemon)
+        self.addCleanup(lambda: heartbeat.stop() or heartbeat.join(timeout=2))
+        heartbeat.set_current_job(job_id, "ingest.process")
+        heartbeat.start()
+
+        def wait_for(predicate, timeout=3.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if predicate():
+                    return True
+                time.sleep(0.01)
+            return predicate()
+
+        def read_row():
+            return self.db.conn.execute(
+                "SELECT * FROM worker_heartbeats WHERE worker_id='worker-a'"
+            ).fetchone()
+
+        def refreshed():
+            row = read_row()
+            job = self._job(job_id)
+            return (
+                row["status"] == "running"
+                and row["current_job_id"] == job_id
+                and row["heartbeat_at"] != STAMP
+                and job["lease_until"] != _after(60)
+            )
+
+        self.assertTrue(wait_for(refreshed))
+        first_row = read_row()
+        first_lease = self._job(job_id)["lease_until"]
+        self.assertEqual(first_row["current_job_type"], "ingest.process")
+        self.assertEqual(self._attempts(job_id)[-1]["lease_until"], first_lease)
+
+        self.db.conn.execute(
+            "UPDATE worker_heartbeats SET heartbeat_at=?, status='idle', current_job_id=NULL "
+            "WHERE worker_id='worker-a'",
+            (STAMP,),
+        )
+        self.db.conn.execute(
+            "UPDATE jobs SET lease_until=? WHERE id=?",
+            (_after(60), job_id),
+        )
+        self.db.conn.execute("UPDATE job_attempts SET lease_until=? WHERE job_id=?", (_after(60), job_id))
+        self.db.conn.commit()
+        self.assertTrue(wait_for(refreshed))
+
+        heartbeat.stop()
+        heartbeat.join(timeout=2)
+        self.assertFalse(heartbeat.is_alive())
+        self.db.conn.execute(
+            "UPDATE worker_heartbeats SET heartbeat_at=? WHERE worker_id='worker-a'",
+            (STAMP,),
+        )
+        self.db.conn.commit()
+        time.sleep(0.2)
+        self.assertEqual(read_row()["heartbeat_at"], STAMP)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import os
 import random
 import re
 import sqlite3
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ from catalog_core import now_iso
 
 ACTIVE_JOB_STATUSES = ("queued", "running", "failed_retryable")
 DEFAULT_LEASE_SECONDS = 900
+DEFAULT_HEARTBEAT_SECONDS = 10
 MAX_RETRY_AFTER_SECONDS = 86400
 MAX_SUMMARY_LENGTH = 500
 MAX_ERROR_CODE_LENGTH = 100
@@ -83,6 +85,22 @@ def _env_int(env, key, default):
     except (TypeError, ValueError):
         return default
     return value if value > 0 else default
+
+
+def worker_id_from_env() -> str:
+    raw = os.environ.get("MUSIC_WORKER_ID")
+    value = str(raw).strip() if raw is not None else ""
+    return value or "worker-1"
+
+
+def lease_seconds_from_env() -> int:
+    return _env_int(os.environ, "MUSIC_JOB_LEASE_SECONDS", DEFAULT_LEASE_SECONDS)
+
+
+def heartbeat_seconds_from_env() -> int:
+    return _env_int(
+        os.environ, "MUSIC_WORKER_HEARTBEAT_SECONDS", DEFAULT_HEARTBEAT_SECONDS
+    )
 
 
 def policy_for(job_type: str, env: Mapping[str, str] | None = None) -> RetryPolicy:
@@ -376,7 +394,169 @@ def _lease_seconds(lease_seconds):
             value = 0
         if value > 0:
             return value
-    return _env_int(os.environ, "MUSIC_JOB_LEASE_SECONDS", DEFAULT_LEASE_SECONDS)
+    return lease_seconds_from_env()
+
+
+def register_worker(db, worker_id: str, *, now: str | None = None) -> None:
+    stamp = now or now_iso()
+    try:
+        db.conn.execute(
+            "INSERT INTO worker_heartbeats(worker_id, started_at, heartbeat_at, status, "
+            "current_job_id, current_job_type, last_success_job_id, last_success_job_type, "
+            "last_success_at, last_error_code, last_error_summary, updated_at) "
+            "VALUES(?, ?, ?, 'idle', NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?) "
+            "ON CONFLICT(worker_id) DO UPDATE SET "
+            "started_at=excluded.started_at, heartbeat_at=excluded.heartbeat_at, "
+            "status='idle', current_job_id=NULL, current_job_type=NULL, "
+            "last_error_code=NULL, last_error_summary=NULL, updated_at=excluded.updated_at",
+            (worker_id, stamp, stamp, stamp),
+        )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+
+
+def refresh_worker(
+    db,
+    worker_id: str,
+    *,
+    status: str = "idle",
+    current_job_id: str | None = None,
+    current_job_type: str | None = None,
+    lease_seconds: int | None = None,
+    now: str | None = None,
+) -> None:
+    if status not in ("idle", "running", "stopped"):
+        raise ValueError("unsupported worker status")
+    stamp = now or now_iso()
+    lease = _lease_seconds(lease_seconds)
+    try:
+        db.conn.execute(
+            "INSERT INTO worker_heartbeats(worker_id, started_at, heartbeat_at, status, "
+            "current_job_id, current_job_type, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(worker_id) DO UPDATE SET "
+            "heartbeat_at=excluded.heartbeat_at, status=excluded.status, "
+            "current_job_id=excluded.current_job_id, "
+            "current_job_type=excluded.current_job_type, updated_at=excluded.updated_at",
+            (worker_id, stamp, stamp, status, current_job_id, current_job_type, stamp),
+        )
+        if status == "running" and current_job_id:
+            lease_until = _add_seconds(stamp, lease)
+            cursor = db.conn.execute(
+                "UPDATE jobs SET lease_until=?, updated_at=? "
+                "WHERE id=? AND worker_id=? AND status='running'",
+                (lease_until, stamp, current_job_id, worker_id),
+            )
+            if cursor.rowcount == 1:
+                db.conn.execute(
+                    "UPDATE job_attempts SET lease_until=? "
+                    "WHERE job_id=? AND worker_id=? AND status='running'",
+                    (lease_until, current_job_id, worker_id),
+                )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+
+
+def mark_worker_stopped(db, worker_id: str, *, now: str | None = None) -> None:
+    stamp = now or now_iso()
+    try:
+        db.conn.execute(
+            "UPDATE worker_heartbeats SET status='stopped', current_job_id=NULL, "
+            "current_job_type=NULL, heartbeat_at=?, updated_at=? WHERE worker_id=?",
+            (stamp, stamp, worker_id),
+        )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+
+
+class _HeartbeatConnection:
+    def __init__(self, conn):
+        self.conn = conn
+
+
+class HeartbeatThread(threading.Thread):
+    def __init__(
+        self,
+        db_path: str,
+        worker_id: str,
+        *,
+        interval_seconds: float | None = None,
+        lease_seconds: int | None = None,
+    ):
+        super().__init__(name=f"heartbeat-{worker_id}", daemon=True)
+        self.db_path = str(db_path)
+        self.worker_id = worker_id
+        interval = heartbeat_seconds_from_env() if interval_seconds is None else interval_seconds
+        try:
+            interval_value = float(interval)
+        except (TypeError, ValueError):
+            interval_value = 0.0
+        if not math.isfinite(interval_value) or interval_value <= 0:
+            interval_value = float(heartbeat_seconds_from_env())
+        self.interval_seconds = interval_value
+        self.lease_seconds = _lease_seconds(lease_seconds)
+        self._stop_event = threading.Event()
+        self._job_lock = threading.Lock()
+        self._current_job_id = None
+        self._current_job_type = None
+
+    def set_current_job(
+        self, job_id: str | None, job_type: str | None
+    ) -> None:
+        with self._job_lock:
+            self._current_job_id = job_id
+            self._current_job_type = job_type if job_id else None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join()
+
+    def run(self) -> None:
+        conn = None
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.OperationalError:
+                pass
+            db = _HeartbeatConnection(conn)
+            while not self._stop_event.is_set():
+                with self._job_lock:
+                    job_id = self._current_job_id
+                    job_type = self._current_job_type
+                try:
+                    refresh_worker(
+                        db,
+                        self.worker_id,
+                        status="running" if job_id else "idle",
+                        current_job_id=job_id,
+                        current_job_type=job_type,
+                        lease_seconds=self.lease_seconds,
+                    )
+                except sqlite3.OperationalError:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                if self._stop_event.wait(self.interval_seconds):
+                    break
+        except sqlite3.OperationalError:
+            return
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
 
 def insert_ingest_job(

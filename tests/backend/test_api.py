@@ -21,6 +21,18 @@ def make_settings(tmp_path, **overrides):
     return Settings(**values)
 
 
+OFFLINE_WORKER = {
+    "status": "offline",
+    "worker_id": None,
+    "heartbeat_at": None,
+    "current_job_id": None,
+    "current_job_type": None,
+    "last_success_job_id": None,
+    "last_success_job_type": None,
+    "last_success_at": None,
+}
+
+
 def test_health_endpoint_reports_database_ok(tmp_path):
     app = create_app(make_settings(tmp_path))
     with TestClient(app) as client:
@@ -31,6 +43,7 @@ def test_health_endpoint_reports_database_ok(tmp_path):
         "database": "ok",
         "app_name": "Test Library",
         "environment": "test",
+        "worker": OFFLINE_WORKER,
     }
 
 
@@ -46,6 +59,7 @@ def test_health_endpoint_returns_503_when_database_is_unavailable(tmp_path):
         "database": "error",
         "app_name": "Test Library",
         "environment": "test",
+        "worker": OFFLINE_WORKER,
     }
 
 
@@ -110,7 +124,14 @@ def test_openapi_contains_typed_api_skeleton(tmp_path):
     for path in ("/api/v1/health", "/api/v1/meta", "/api/v1/artists"):
         assert path in schema["paths"]
     components = schema["components"]["schemas"]
-    for name in ("HealthResponse", "MetaResponse", "ArtistListResponse", "ArtistResponse"):
+    for name in (
+        "HealthResponse",
+        "HealthErrorResponse",
+        "WorkerHealthResponse",
+        "MetaResponse",
+        "ArtistListResponse",
+        "ArtistResponse",
+    ):
         assert name in components
 
 
