@@ -1,7 +1,8 @@
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 class Settings(BaseSettings):
@@ -20,7 +21,26 @@ class Settings(BaseSettings):
     sqlite_busy_timeout_ms: int = Field(default=5000, ge=0)
     debug: bool = False
 
+    @field_validator("database_path", mode="before")
+    @classmethod
+    def validate_database_path(cls, value):
+        if value is None or str(value).strip() == "":
+            raise ValueError("database_path must not be empty")
+        return value
+
+    @field_validator("api_prefix")
+    @classmethod
+    def validate_api_prefix(cls, value: str) -> str:
+        if (
+            not isinstance(value, str)
+            or not value.startswith("/")
+            or value.endswith("/")
+            or "//" in value
+        ):
+            raise ValueError("api_prefix must start with '/' and must not end with '/' or contain '//'")
+        return value
+
     @property
     def database_url(self) -> str:
         path = self.database_path.expanduser().resolve()
-        return f"sqlite:///{path.as_posix()}"
+        return URL.create("sqlite", database=str(path)).render_as_string(hide_password=False)

@@ -45,6 +45,8 @@ def create_engine_from_url(
             cursor.execute("PRAGMA foreign_keys=ON")
             if sqlite_wal:
                 cursor.execute("PRAGMA journal_mode=WAL")
+            else:
+                cursor.execute("PRAGMA journal_mode=DELETE")
         finally:
             cursor.close()
 

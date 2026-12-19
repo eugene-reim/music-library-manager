@@ -9,7 +9,9 @@ The `backend` package provides the foundation for the future FastAPI web/API ser
 
 ## Configuration
 
-Defaults are suitable for local development; override values through environment variables or a local `.env` file that is not committed.
+Defaults target the container runtime path (`/music/database/catalog.sqlite3`). For host runs set `MLM_DATABASE_PATH` to a writable local path; the backend creates a missing parent directory.
+
+Override values through environment variables or a local `.env` file that is not committed.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -32,7 +34,12 @@ alembic upgrade head
 alembic downgrade -1
 ```
 
-`alembic.ini` uses the `backend/migrations` directory. Set `MLM_DATABASE_PATH` to target a specific database, or override `sqlalchemy.url` in a local Alembic configuration. Back up an existing catalog database before applying migrations.
+`alembic.ini` uses the `backend/migrations` directory and leaves `sqlalchemy.url` empty by default. Target selection precedence is:
+
+1. A non-empty `sqlalchemy.url` set explicitly on the Alembic config.
+2. Otherwise `Settings.database_url` from `MLM_*` environment variables or local `.env`.
+
+The initial migration adopts an existing compatible `artists` table from the current worker catalog by stamping the baseline without recreating it. Incompatible existing tables are rejected before Alembic creates `alembic_version`. Downgrading the baseline refuses to drop `artists` from an existing worker catalog that has `schema_meta`. Back up an existing catalog database before applying migrations.
 
 ## Running the API
 

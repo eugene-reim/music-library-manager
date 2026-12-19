@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.engine import make_url
 
 from backend.config import Settings
 
@@ -58,3 +59,24 @@ def test_relative_database_path_is_resolved_for_url(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     settings = Settings(_env_file=None, database_path=Path("data/catalog.sqlite3"))
     assert settings.database_url == f"sqlite:///{(tmp_path / 'data' / 'catalog.sqlite3').as_posix()}"
+
+
+def test_database_url_encodes_url_significant_characters(tmp_path):
+    database_path = tmp_path / "a?b%20#c.sqlite3"
+    settings = Settings(_env_file=None, database_path=database_path)
+    parsed = make_url(settings.database_url)
+    assert parsed.database == str(database_path.resolve())
+
+
+def test_invalid_api_prefix_is_rejected(monkeypatch):
+    for value in ("api/v1", "/api/v1/", "v1"):
+        with monkeypatch.context() as patch:
+            patch.setenv("MLM_API_PREFIX", value)
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None)
+
+
+def test_empty_database_path_is_rejected(monkeypatch):
+    monkeypatch.setenv("MLM_DATABASE_PATH", "   ")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

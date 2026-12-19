@@ -10,6 +10,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from backend.schema_compat import check_artists_table_compatibility
+
 revision: str = "0001_initial"
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
@@ -17,6 +19,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    inspector = sa.inspect(op.get_bind())
+    if "artists" in inspector.get_table_names():
+        compatible, reason = check_artists_table_compatibility(inspector)
+        if not compatible:
+            raise RuntimeError(
+                f"existing artists table is incompatible with baseline migration: {reason}"
+            )
+        return
     op.create_table(
         "artists",
         sa.Column("id", sa.Integer(), primary_key=True, nullable=False),
@@ -29,4 +39,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    inspector = sa.inspect(op.get_bind())
+    tables = set(inspector.get_table_names())
+    if "artists" not in tables:
+        return
+    if "schema_meta" in tables:
+        raise RuntimeError("refusing to drop artists table from existing worker catalog")
     op.drop_table("artists")
