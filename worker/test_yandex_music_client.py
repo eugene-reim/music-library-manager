@@ -9,17 +9,23 @@ import urllib.request
 from pathlib import Path
 
 from yandex_music_client import (
+    MAX_RETRY_AFTER,
+    DeviceCode,
     HttpResponse,
     Token,
     YandexAuthError,
     YandexMusicClient,
+    YandexMusicError,
     YandexOAuthClient,
     YandexProtocolError,
     YandexRateLimitError,
     YandexRestrictedError,
     YandexUnavailableError,
     _SafeRedirectHandler,
+    load_token,
     load_token_file,
+    mask_secret,
+    redact_secrets,
     save_token_file,
 )
 
@@ -118,6 +124,76 @@ class TokenFileTests(unittest.TestCase):
             save_token_file(path, Token(access_token="secret-value"))
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(path.parent.parent.stat().st_mode), 0o700)
+
+    def test_load_token_prefers_explicit_file_then_env_file_then_env_access_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            explicit = Path(tmp) / "explicit.json"
+            env_file = Path(tmp) / "env.json"
+            save_token_file(explicit, Token(access_token="explicit-secret"))
+            save_token_file(env_file, Token(access_token="env-file-secret"))
+            env = {
+                "YANDEX_MUSIC_TOKEN_FILE": str(env_file),
+                "YANDEX_MUSIC_ACCESS_TOKEN": "direct-secret",
+            }
+            self.assertEqual(load_token(explicit, env=env).access_token, "explicit-secret")
+            self.assertEqual(load_token(env=env).access_token, "env-file-secret")
+            direct = load_token(env={"YANDEX_MUSIC_ACCESS_TOKEN": "  direct-secret  "})
+            self.assertEqual(direct.access_token, "direct-secret")
+            self.assertIsNone(direct.refresh_token)
+            self.assertIsNone(direct.expires_in)
+
+    def test_load_token_rejects_missing_empty_and_whitespace_sources_without_echoing_values(self):
+        with self.assertRaises(YandexAuthError) as missing:
+            load_token(env={})
+        self.assertNotIn("secret", str(missing.exception))
+        with self.assertRaises(YandexAuthError):
+            load_token(env={"YANDEX_MUSIC_ACCESS_TOKEN": "   "})
+        with self.assertRaises(YandexAuthError):
+            load_token(env={"YANDEX_MUSIC_TOKEN_FILE": "   "})
+        with self.assertRaises(YandexAuthError) as missing_file:
+            load_token(env={"YANDEX_MUSIC_TOKEN_FILE": "/tmp/does-not-exist-yandex.json"})
+        self.assertNotIn("secret", str(missing_file.exception))
+
+    def test_token_expiry_properties_and_expired_check(self):
+        token = Token(access_token="secret", expires_in=60, obtained_at=100.0)
+        self.assertEqual(token.expires_at, 160.0)
+        self.assertFalse(token.is_expired(now=159.0))
+        self.assertTrue(token.is_expired(now=160.0))
+        self.assertIsNone(Token(access_token="secret", obtained_at=100.0).expires_at)
+        self.assertFalse(Token(access_token="secret", obtained_at=100.0).is_expired(now=1000.0))
+        self.assertIsNone(Token(access_token="secret", expires_in=0, obtained_at=100.0).expires_at)
+
+    def test_reprs_and_redaction_never_expose_fake_secrets(self):
+        token = Token(access_token="access-secret", refresh_token="refresh-secret")
+        client = YandexMusicClient(FakeTransport([]), token)
+        oauth = YandexOAuthClient(
+            FakeTransport([]),
+            client_id="test-client",
+            client_secret="client-secret-value",
+        )
+        device = DeviceCode(
+            device_code="device-secret-code",
+            user_code="ABCD-EFGH",
+            verification_url="https://oauth.yandex.ru/device",
+            expires_in=600,
+            interval=5,
+        )
+        for value in (repr(token), repr(device)):
+            self.assertNotIn("secret", value)
+        for value in (repr(client), repr(oauth)):
+            for secret in ("access-secret", "refresh-secret", "client-secret-value", "token"):
+                self.assertNotIn(secret, value.replace("token='***'", ""))
+        self.assertIn("***", repr(client))
+        self.assertIn("client_secret='***'", repr(oauth))
+        self.assertEqual(mask_secret("secret-value"), "***")
+        self.assertEqual(mask_secret(""), "")
+        self.assertEqual(mask_secret(None), "")
+        text = redact_secrets(
+            "failed secret and longer-secret plus secret",
+            ["secret", "longer-secret"],
+        )
+        self.assertNotIn("secret", text)
+        self.assertEqual(text, "failed *** and *** plus ***")
 
 
 class OAuthDeviceFlowTests(unittest.TestCase):
@@ -240,6 +316,7 @@ class YandexMusicClientTests(unittest.TestCase):
             sleep=self.clock.sleep,
             max_retries=max_retries,
             retry_base_seconds=0.5,
+            clock=self.clock.clock,
         )
 
     def test_fetches_playlist_and_normalizes_track_metadata(self):
@@ -351,7 +428,34 @@ class YandexMusicClientTests(unittest.TestCase):
         ])
         snapshot = self.client(transport, max_retries=1).fetch_playlist("lk.cap")
         self.assertEqual(snapshot.title, "Recovered")
-        self.assertEqual(self.clock.sleeps, [300.0])
+        self.assertEqual(self.clock.sleeps, [MAX_RETRY_AFTER])
+        self.assertEqual(MAX_RETRY_AFTER, 86400.0)
+
+    def test_retry_after_http_date_uses_clock_and_5xx_honors_header(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "Thu, 01 Jan 1970 00:00:05 GMT"}, b"{}"),
+            HttpResponse(500, {"Retry-After": "7"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=2).fetch_playlist("lk.date")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [5.0, 7.0])
+
+    def test_exhausted_retry_errors_expose_retry_after_and_auth_not_retried(self):
+        rate_transport = FakeTransport([HttpResponse(429, {"Retry-After": "4"}, b"{}")])
+        with self.assertRaises(YandexRateLimitError) as rate:
+            self.client(rate_transport, max_retries=0).fetch_playlist("lk.rate-meta")
+        self.assertEqual(rate.exception.retry_after, 4.0)
+
+        unavailable_transport = FakeTransport([HttpResponse(503, {"Retry-After": "6"}, b"{}")])
+        with self.assertRaises(YandexUnavailableError) as unavailable:
+            self.client(unavailable_transport, max_retries=0).fetch_playlist("lk.unavailable-meta")
+        self.assertEqual(unavailable.exception.retry_after, 6.0)
+
+        not_found = FakeTransport([HttpResponse(404, {}, b"{}")])
+        with self.assertRaises(YandexMusicError):
+            self.client(not_found, max_retries=2).fetch_playlist("lk.missing")
+        self.assertEqual(len(not_found.requests), 1)
 
     def test_malformed_json_raises_protocol_error(self):
         transport = FakeTransport([HttpResponse(200, {}, b"not-json")])

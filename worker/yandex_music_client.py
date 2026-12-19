@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -10,8 +11,10 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 OAUTH_BASE_URL = "https://oauth.yandex.ru"
 MUSIC_BASE_URL = "https://api.music.yandex.net"
@@ -19,7 +22,7 @@ USER_AGENT = "Yandex-Music-API"
 MUSIC_CLIENT_HEADER = "YandexMusicAndroid/24023621"
 _DOWNLOAD_SIGN_SALT = "XGRlBW9FXlekgbPrRHuSiA"
 _TRACK_CHUNK_SIZE = 100
-MAX_RETRY_AFTER = 300.0
+MAX_RETRY_AFTER = 86400.0
 MAX_DOWNLOAD_INFO_BYTES = 1_000_000
 ALLOWED_DOWNLOAD_HOST_SUFFIXES = ("yandex.net", "yandex.ru", "yandex.com")
 
@@ -39,7 +42,9 @@ class YandexRateLimitError(YandexMusicError):
 
 
 class YandexUnavailableError(YandexMusicError):
-    pass
+    def __init__(self, message: str, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class YandexRestrictedError(YandexMusicError):
@@ -117,6 +122,18 @@ class Token:
     expires_in: Optional[int] = None
     token_type: Optional[str] = None
     obtained_at: float = field(default_factory=time.time)
+
+    @property
+    def expires_at(self) -> Optional[float]:
+        if self.expires_in is None or self.expires_in <= 0:
+            return None
+        return float(self.obtained_at) + float(self.expires_in)
+
+    def is_expired(self, now: Optional[float] = None) -> bool:
+        expires_at = self.expires_at
+        if expires_at is None:
+            return False
+        return (time.time() if now is None else float(now)) >= expires_at
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -216,6 +233,41 @@ def load_token_file(path: Union[str, Path]) -> Token:
     return Token.from_dict(data)
 
 
+def mask_secret(value: Optional[str]) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    return "***" if text.strip() else ""
+
+
+def redact_secrets(text: str, secrets: Sequence[str]) -> str:
+    result = str(text)
+    for secret in sorted(
+        {str(value) for value in secrets if value is not None and str(value)},
+        key=len,
+        reverse=True,
+    ):
+        result = result.replace(secret, "***")
+    return result
+
+
+def load_token(
+    source: Optional[Union[str, Path]] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Token:
+    if source is not None:
+        return load_token_file(source)
+    values = os.environ if env is None else env
+    token_file = values.get("YANDEX_MUSIC_TOKEN_FILE")
+    if isinstance(token_file, str) and token_file.strip():
+        return load_token_file(token_file.strip())
+    access_token = values.get("YANDEX_MUSIC_ACCESS_TOKEN")
+    if isinstance(access_token, str) and access_token.strip():
+        return Token(access_token=access_token.strip())
+    raise YandexAuthError("Yandex Music token source is not configured")
+
+
 def _parse_json(response: HttpResponse, context: str) -> Any:
     try:
         return json.loads(response.body.decode("utf-8"))
@@ -223,7 +275,10 @@ def _parse_json(response: HttpResponse, context: str) -> Any:
         raise YandexProtocolError(f"invalid JSON in {context} response") from None
 
 
-def _parse_retry_after(headers: Dict[str, str]) -> Optional[float]:
+def _parse_retry_after(
+    headers: Dict[str, str],
+    now: Optional[Callable[[], float]] = None,
+) -> Optional[float]:
     value = None
     for key, raw in (headers or {}).items():
         if str(key).lower() == "retry-after":
@@ -232,9 +287,23 @@ def _parse_retry_after(headers: Dict[str, str]) -> Optional[float]:
     if value is None:
         return None
     try:
-        return min(MAX_RETRY_AFTER, max(0.0, float(value)))
+        delay = float(value)
+        if not math.isfinite(delay):
+            return None
+        return min(MAX_RETRY_AFTER, max(0.0, delay))
     except (TypeError, ValueError):
+        pass
+    try:
+        parsed = parsedate_to_datetime(str(value))
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    current = (time.time if now is None else now)()
+    delay = parsed.timestamp() - float(current)
+    return min(MAX_RETRY_AFTER, max(0.0, delay))
 
 
 class YandexOAuthClient:
@@ -260,6 +329,13 @@ class YandexOAuthClient:
         self.device_name = device_name
         self._sleep = sleep
         self._clock = clock
+
+    def __repr__(self) -> str:
+        secret = "***" if self.client_secret else None
+        return (
+            f"YandexOAuthClient(base_url={self.base_url!r}, client_id={self.client_id!r}, "
+            f"client_secret={secret!r})"
+        )
 
     def _oauth_error(self, response: HttpResponse) -> YandexMusicError:
         error_code = "oauth_error"
@@ -385,17 +461,26 @@ class YandexMusicClient:
         max_retries: int = 2,
         retry_base_seconds: float = 0.5,
         timeout: float = 30,
+        clock: Callable[[], float] = time.time,
     ):
         token_value = token.access_token if isinstance(token, Token) else str(token or "")
         if not token_value:
             raise ValueError("Yandex Music token is required")
         self._token = token_value
+        self._token_expires_at = token.expires_at if isinstance(token, Token) else None
         self.transport = transport
         self.base_url = base_url.rstrip("/")
         self._sleep = sleep
+        self._clock = clock
         self.max_retries = max(0, int(max_retries))
         self.retry_base_seconds = max(0.0, float(retry_base_seconds))
         self.timeout = timeout
+
+    def __repr__(self) -> str:
+        return (
+            f"YandexMusicClient(base_url={self.base_url!r}, token='***', "
+            f"max_retries={self.max_retries})"
+        )
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -438,16 +523,21 @@ class YandexMusicClient:
                     raise YandexAuthError("Yandex Music authorization failed or token expired")
                 raise YandexUnavailableError("Yandex download link rejected")
             if status == 429:
-                retry_after = _parse_retry_after(response.headers)
+                retry_after = _parse_retry_after(response.headers, self._clock)
                 if attempt < self.max_retries:
                     delay = retry_after if retry_after is not None else self.retry_base_seconds * (2 ** attempt)
                     self._sleep(delay)
                     continue
                 raise YandexRateLimitError("Yandex Music rate limit exceeded", retry_after)
             if 500 <= status < 600:
-                last_exception = YandexUnavailableError(f"Yandex Music service unavailable ({status})")
+                retry_after = _parse_retry_after(response.headers, self._clock)
+                last_exception = YandexUnavailableError(
+                    f"Yandex Music service unavailable ({status})",
+                    retry_after=retry_after,
+                )
                 if attempt < self.max_retries:
-                    self._sleep(self.retry_base_seconds * (2 ** attempt))
+                    delay = retry_after if retry_after is not None else self.retry_base_seconds * (2 ** attempt)
+                    self._sleep(delay)
                     continue
                 raise last_exception
             if status == 404:
