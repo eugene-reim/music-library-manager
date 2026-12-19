@@ -12,6 +12,7 @@ from catalog_core import CatalogDB, classify_version
 from quality_service import (
     QUALITY_RANK_TITLES,
     QualityError,
+    apply_quality_upgrade,
     ensure_lossy_candidate,
     list_quality_upgrades,
     quality_passport,
@@ -265,6 +266,134 @@ class QualityQueueTests(unittest.TestCase):
         self.db.conn.commit()
         with self.assertRaises(QualityError):
             ensure_lossy_candidate(self.db, ids["file_id"])
+
+    def _prepare_replacement(self, *, candidate_rank=1, candidate_codec="flac",
+                             candidate_bitrate=None, candidate_bit_depth=24,
+                             candidate_lossless=True, candidate_recording_id=None):
+        original = self.record_file(
+            title="Song", codec="mp3", bitrate=320000, rank=3, lossless=False,
+            source_url="https://example.invalid/original", source_type="yandex",
+            sha256="sha-old", mb_recording_id="mb-song",
+        )
+        candidate = self.record_file(
+            title="Song", codec=candidate_codec, bitrate=candidate_bitrate,
+            bit_depth=candidate_bit_depth, rank=candidate_rank,
+            lossless=candidate_lossless, sha256="sha-new", mb_recording_id="mb-song",
+        )
+        upgrade_id = original["quality_upgrade_id"]
+        candidate_id = candidate["file_id"]
+        if candidate_recording_id is not None:
+            self.db.conn.execute("UPDATE files SET recording_id=? WHERE id=?", (candidate_recording_id, candidate_id))
+        self.db.conn.execute("UPDATE files SET status='pending_replacement' WHERE id=?", (candidate_id,))
+        self.db.conn.execute(
+            "UPDATE quality_upgrades SET candidate_file_id=?, status='candidate_ready', note=? WHERE id=?",
+            (candidate_id, "candidate staged", upgrade_id),
+        )
+        self.db.conn.commit()
+        return original, candidate, upgrade_id, candidate_id
+
+    def test_apply_upgrade_retains_old_file_and_preserves_recording_version_history(self):
+        original, candidate, upgrade_id, candidate_id = self._prepare_replacement()
+        recording_before = dict(self.db.conn.execute("SELECT * FROM recordings WHERE id=?", (original["recording_id"],)).fetchone())
+        self.db.add_history("inbox/old.mp3", None, "sha-old", "imported", recording_id=original["recording_id"], file_id=original["file_id"], note="old history")
+
+        result = apply_quality_upgrade(self.db, upgrade_id, candidate_id)
+
+        self.assertEqual(result["outcome"], "quality_upgrade_applied")
+        self.assertEqual(result["old_status"], "replaced")
+        old_file = dict(self.db.conn.execute("SELECT * FROM files WHERE id=?", (original["file_id"],)).fetchone())
+        new_file = dict(self.db.conn.execute("SELECT * FROM files WHERE id=?", (candidate_id,)).fetchone())
+        upgrade = dict(self.db.conn.execute("SELECT * FROM quality_upgrades WHERE id=?", (upgrade_id,)).fetchone())
+        recording_after = dict(self.db.conn.execute("SELECT * FROM recordings WHERE id=?", (original["recording_id"],)).fetchone())
+        self.assertEqual(old_file["status"], "replaced")
+        self.assertEqual(old_file["replaced_by_file_id"], candidate_id)
+        self.assertEqual(old_file["revision"], 2)
+        self.assertEqual(new_file["status"], "active")
+        self.assertEqual(new_file["revision"], 2)
+        self.assertEqual(upgrade["status"], "applied")
+        self.assertEqual(upgrade["candidate_file_id"], candidate_id)
+        self.assertEqual(upgrade["revision"], 2)
+        self.assertEqual(recording_after, recording_before)
+        self.assertEqual(old_file["codec"], "mp3")
+        self.assertEqual(old_file["quality_rank"], 3)
+        self.assertEqual(new_file["codec"], "flac")
+        self.assertEqual(new_file["bit_depth"], 24)
+        self.assertEqual(new_file["quality_rank"], 1)
+        history = self.db.conn.execute("SELECT * FROM import_history ORDER BY id").fetchall()
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0]["outcome"], "imported")
+        audit = history[1]
+        self.assertEqual(audit["outcome"], "quality_upgrade_applied")
+        self.assertEqual(audit["recording_id"], original["recording_id"])
+        self.assertEqual(audit["file_id"], candidate_id)
+        note = json.loads(audit["note"])
+        self.assertEqual(note["upgrade_id"], upgrade_id)
+        self.assertEqual(note["old_file_id"], original["file_id"])
+        self.assertEqual(note["new_file_id"], candidate_id)
+        self.assertEqual(note["recording_id"], original["recording_id"])
+        self.assertEqual(note["version_key"], recording_before["version_key"])
+        self.assertEqual(note["old_quality_rank"], 3)
+        self.assertEqual(note["new_quality_rank"], 1)
+        self.assertFalse(note["delete_old_copy"])
+        self.assertEqual(note["old_status"], "replaced")
+
+    def test_apply_upgrade_delete_old_copy_requires_explicit_confirmation(self):
+        original, candidate, upgrade_id, candidate_id = self._prepare_replacement()
+        with self.assertRaises(QualityError):
+            apply_quality_upgrade(self.db, upgrade_id, candidate_id, delete_old_copy=True)
+        old_file = self.db.conn.execute("SELECT status, revision FROM files WHERE id=?", (original["file_id"],)).fetchone()
+        new_file = self.db.conn.execute("SELECT status FROM files WHERE id=?", (candidate_id,)).fetchone()
+        upgrade = self.db.conn.execute("SELECT status, revision FROM quality_upgrades WHERE id=?", (upgrade_id,)).fetchone()
+        self.assertEqual((old_file["status"], old_file["revision"]), ("active", 1))
+        self.assertEqual(new_file["status"], "pending_replacement")
+        self.assertEqual((upgrade["status"], upgrade["revision"]), ("candidate_ready", 1))
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
+
+        result = apply_quality_upgrade(
+            self.db,
+            upgrade_id,
+            candidate_id,
+            delete_old_copy=True,
+            confirm_delete_old_copy=True,
+        )
+        self.assertEqual(result["old_status"], "purged")
+        old_file = self.db.conn.execute("SELECT status, replaced_by_file_id FROM files WHERE id=?", (original["file_id"],)).fetchone()
+        self.assertEqual((old_file["status"], old_file["replaced_by_file_id"]), ("purged", candidate_id))
+        note = json.loads(self.db.conn.execute("SELECT note FROM import_history").fetchone()["note"])
+        self.assertTrue(note["delete_old_copy"])
+        self.assertEqual(note["old_status"], "purged")
+
+    def test_apply_upgrade_rejects_wrong_recording_or_version_candidate(self):
+        original = self.record_file(title="Song", codec="mp3", bitrate=320000, rank=3, lossless=False, sha256="sha-old", mb_recording_id="mb-song")
+        other = self.record_file(title="Other Song", codec="flac", bitrate=None, bit_depth=24, rank=1, lossless=True, sha256="sha-other", mb_recording_id="mb-other")
+        self.db.conn.execute("UPDATE files SET status='pending_replacement' WHERE id=?", (other["file_id"],))
+        self.db.conn.execute("UPDATE quality_upgrades SET candidate_file_id=?, status='candidate_ready' WHERE id=?", (other["file_id"], original["quality_upgrade_id"]))
+        self.db.conn.commit()
+        with self.assertRaisesRegex(QualityError, "recording"):
+            apply_quality_upgrade(self.db, original["quality_upgrade_id"], other["file_id"])
+        self.assertEqual(self.db.conn.execute("SELECT status FROM files WHERE id=?", (original["file_id"],)).fetchone()[0], "active")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
+
+    def test_apply_upgrade_rejects_worse_rank_wrong_status_and_inflated_metadata(self):
+        original, candidate, upgrade_id, candidate_id = self._prepare_replacement(
+            candidate_rank=4, candidate_codec="mp3", candidate_bitrate=128000,
+            candidate_bit_depth=None, candidate_lossless=False,
+        )
+        with self.assertRaisesRegex(QualityError, "better"):
+            apply_quality_upgrade(self.db, upgrade_id, candidate_id)
+        self.db.conn.execute("UPDATE files SET status='active' WHERE id=?", (candidate_id,))
+        self.db.conn.commit()
+        with self.assertRaisesRegex(QualityError, "pending_replacement"):
+            apply_quality_upgrade(self.db, upgrade_id, candidate_id)
+        self.db.conn.execute(
+            "UPDATE files SET status='pending_replacement', quality_rank=1, lossless=0 WHERE id=?",
+            (candidate_id,),
+        )
+        self.db.conn.commit()
+        with self.assertRaises(QualityError):
+            apply_quality_upgrade(self.db, upgrade_id, candidate_id)
+        self.assertEqual(self.db.conn.execute("SELECT status FROM files WHERE id=?", (original["file_id"],)).fetchone()[0], "active")
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
 
 
 if __name__ == "__main__":

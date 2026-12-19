@@ -259,3 +259,102 @@ def list_quality_upgrades(db, status=None):
             "passport": passport,
         })
     return results
+
+
+def apply_quality_upgrade(db, upgrade_id, new_file_id, *, delete_old_copy=False, confirm_delete_old_copy=False):
+    if delete_old_copy and not confirm_delete_old_copy:
+        raise QualityError("deleting the old copy requires explicit confirmation")
+    upgrade_row = db.conn.execute("SELECT * FROM quality_upgrades WHERE id=?", (upgrade_id,)).fetchone()
+    if upgrade_row is None:
+        raise QualityError(f"quality upgrade not found: {upgrade_id}")
+    upgrade = dict(upgrade_row)
+    if upgrade["status"] not in ("pending", "candidate_ready"):
+        raise QualityError(f"quality upgrade is not applicable in status {upgrade['status']}")
+    if upgrade.get("candidate_file_id") != new_file_id:
+        raise QualityError("new_file_id does not match the upgrade candidate")
+    old = _file_row(db, upgrade["current_file_id"])
+    new = _file_row(db, new_file_id)
+    validate_quality_fields(old)
+    validate_quality_fields(new)
+    if old["status"] != "active":
+        raise QualityError("current file is not active")
+    if new["status"] != "pending_replacement":
+        raise QualityError("candidate file is not pending_replacement")
+    if old["recording_id"] != upgrade["recording_id"] or new["recording_id"] != upgrade["recording_id"]:
+        raise QualityError("candidate recording or version does not match the upgrade")
+    if new["quality_rank"] >= old["quality_rank"]:
+        raise QualityError("candidate quality is not better than current file")
+    recording_row = db.conn.execute(
+        "SELECT id, version_key, version_type, version_flags FROM recordings WHERE id=?",
+        (old["recording_id"],),
+    ).fetchone()
+    if recording_row is None:
+        raise QualityError("recording not found for quality upgrade")
+    recording = dict(recording_row)
+    old_status = "purged" if delete_old_copy else "replaced"
+    created_at = now_iso()
+    audit = {
+        "upgrade_id": upgrade_id,
+        "old_file_id": old["id"],
+        "new_file_id": new_file_id,
+        "recording_id": old["recording_id"],
+        "version_key": recording["version_key"],
+        "version_type": recording["version_type"],
+        "version_flags": recording["version_flags"],
+        "old_quality_rank": old["quality_rank"],
+        "new_quality_rank": new["quality_rank"],
+        "old_quality_label": old["quality_label"],
+        "new_quality_label": new["quality_label"],
+        "old_sha256": old["sha256"],
+        "new_sha256": new["sha256"],
+        "old_path": old["path"],
+        "new_path": new["path"],
+        "delete_old_copy": bool(delete_old_copy),
+        "old_status": old_status,
+        "new_status": "active",
+        "applied_at": created_at,
+    }
+    try:
+        with db.conn:
+            db.conn.execute(
+                "UPDATE files SET status=?, replaced_by_file_id=?, revision=COALESCE(revision, 1) + 1 WHERE id=?",
+                (old_status, new_file_id, old["id"]),
+            )
+            db.conn.execute(
+                "UPDATE files SET status='active', revision=COALESCE(revision, 1) + 1 WHERE id=?",
+                (new_file_id,),
+            )
+            db.conn.execute(
+                "UPDATE quality_upgrades SET status='applied', candidate_file_id=?, "
+                "revision=COALESCE(revision, 1) + 1 WHERE id=?",
+                (new_file_id, upgrade_id),
+            )
+            db.conn.execute(
+                "INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, "
+                "recording_id, file_id, review_id, note, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    None,
+                    None,
+                    new["sha256"],
+                    "quality_upgrade_applied",
+                    old["recording_id"],
+                    new_file_id,
+                    None,
+                    json.dumps(audit, ensure_ascii=False),
+                    created_at,
+                ),
+            )
+    except Exception:
+        db.conn.rollback()
+        raise
+    return {
+        "outcome": "quality_upgrade_applied",
+        "upgrade_id": upgrade_id,
+        "old_file_id": old["id"],
+        "new_file_id": new_file_id,
+        "recording_id": old["recording_id"],
+        "version_key": recording["version_key"],
+        "old_status": old_status,
+        "new_status": "active",
+        "audit": audit,
+    }
