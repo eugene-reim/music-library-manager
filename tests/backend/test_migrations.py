@@ -142,7 +142,7 @@ def test_upgrade_adopts_compatible_existing_worker_catalog(tmp_path):
         with engine.connect() as db_connection:
             version = db_connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
             artists = db_connection.execute(text("SELECT name FROM artists")).scalars().all()
-        assert version == "0002_catalog_v2"
+        assert version == "0003_duplicate_checks"
         assert artists == ["Existing Artist"]
     finally:
         engine.dispose()

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -475,6 +475,45 @@ CREATE TABLE IF NOT EXISTS manual_overrides (
     applied_at TEXT,
     applied_file_id INTEGER
 );
+CREATE TABLE IF NOT EXISTS duplicate_checks (
+    id INTEGER PRIMARY KEY,
+    checked_at TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (
+        decision IN (
+            'duplicate_exact',
+            'duplicate_acoustic',
+            'review_similar_version',
+            'review_possible_duplicate',
+            'no_match'
+        )
+    ),
+    reason TEXT,
+    source TEXT NOT NULL DEFAULT 'import' CHECK (
+        source IN ('import', 'recompute', 'upgrade', 'migration')
+    ),
+    incoming_sha256 TEXT,
+    incoming_path TEXT,
+    incoming_version_key TEXT,
+    matched_file_id INTEGER REFERENCES files(id),
+    matched_recording_id INTEGER REFERENCES recordings(id),
+    similarity REAL,
+    coverage REAL,
+    offset_frames INTEGER,
+    overlap_frames INTEGER,
+    score REAL,
+    same_version INTEGER NOT NULL DEFAULT 0,
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_incoming_sha
+    ON duplicate_checks(incoming_sha256);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_matched_file
+    ON duplicate_checks(matched_file_id);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_decision
+    ON duplicate_checks(decision);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_source
+    ON duplicate_checks(source);
+CREATE INDEX IF NOT EXISTS idx_duplicate_checks_checked_at
+    ON duplicate_checks(checked_at);
 """
 
 YANDEX_PLAYLIST_SCHEMA = """

@@ -1,7 +1,11 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
+from catalog_core import CatalogDB
 from duplicate_service import DuplicateConfig, compare_fingerprints
+from duplicate_store import list_duplicate_checks, record_duplicate_check
 
 
 class DuplicateConfigTests(unittest.TestCase):
@@ -106,6 +110,46 @@ class FingerprintComparisonTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(abs(result["offset_frames"]), 4)
         self.assertIsNone(compare_fingerprints(self.base, shifted, max_offset=2, coarse_step=1))
+
+
+class DuplicateStoreTests(unittest.TestCase):
+    def test_record_and_list_duplicate_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = CatalogDB(Path(tmp) / "catalog.sqlite3")
+            try:
+                result = {
+                    "checked_at": "2026-01-02T03:04:05+00:00",
+                    "decision": "review_similar_version",
+                    "reason": "similar_different_version",
+                    "incoming": {
+                        "sha256": "incoming-sha",
+                        "source_path": "inbox/a.flac",
+                        "version_key": "song|artist|live|live",
+                    },
+                    "matched_file": {"file_id": None, "recording_id": None},
+                    "similarity": 0.97,
+                    "coverage": 0.99,
+                    "offset_frames": -4,
+                    "overlap_frames": 790,
+                    "score": 0.969,
+                    "same_version": False,
+                }
+                check_id = record_duplicate_check(db, result, source="recompute")
+                self.assertGreater(check_id, 0)
+                rows = list_duplicate_checks(db, incoming_sha256="incoming-sha", source="recompute")
+                self.assertEqual(len(rows), 1)
+                row = rows[0]
+                self.assertEqual(row["decision"], "review_similar_version")
+                self.assertEqual(row["reason"], "similar_different_version")
+                self.assertEqual(row["similarity"], 0.97)
+                self.assertEqual(row["coverage"], 0.99)
+                self.assertEqual(row["offset_frames"], -4)
+                self.assertEqual(row["overlap_frames"], 790)
+                self.assertEqual(row["same_version"], 0)
+                self.assertEqual(row["details"], result)
+                self.assertEqual(list_duplicate_checks(db, decision="duplicate_exact"), [])
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":
