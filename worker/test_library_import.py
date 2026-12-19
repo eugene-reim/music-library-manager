@@ -134,6 +134,55 @@ class LibraryImportTests(unittest.TestCase):
         self.assertTrue(destination.is_relative_to(self.library))
         self.assertEqual(destination, self.library / "_escape/Song.flac")
 
+    def test_before_move_callback_is_called_once_with_chosen_destination_before_move(self):
+        events = []
+
+        def before_move(source, destination, kind, metadata):
+            events.append((Path(source), Path(destination), kind, metadata, Path(source).is_file(), Path(destination).exists()))
+
+        with mock.patch.object(library_import, "write_tags", side_effect=lambda path, meta: None):
+            destination = import_to_library(self.source, self.meta, self.library, before_move=before_move)
+
+        expected = self.library / "Album Artist/2020 - Album/03 Song.flac"
+        self.assertEqual(destination, expected)
+        self.assertEqual(events, [(self.source, expected, "library", None, True, False)])
+        self.assertFalse(self.source.exists())
+        self.assertEqual(destination.read_bytes(), b"audio-bytes")
+
+    def test_before_move_callback_receives_collision_destination(self):
+        existing = self.library / "Album Artist/2020 - Album/03 Song.flac"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"existing-audio")
+        events = []
+
+        def before_move(source, destination, kind, metadata):
+            events.append((Path(source), Path(destination), kind, metadata))
+
+        with mock.patch.object(library_import, "write_tags", side_effect=lambda path, meta: None):
+            destination = import_to_library(self.source, self.meta, self.library, before_move=before_move)
+
+        self.assertNotEqual(destination, existing)
+        self.assertEqual(events, [(self.source, destination, "library", None)])
+        self.assertEqual(existing.read_bytes(), b"existing-audio")
+        self.assertFalse(self.source.exists())
+        self.assertTrue(destination.is_file())
+
+    def test_before_move_callback_failure_leaves_source_and_library_untouched(self):
+        calls = []
+
+        def before_move(source, destination, kind, metadata):
+            calls.append((Path(source), Path(destination), kind, metadata))
+            raise RuntimeError("intent failed")
+
+        with mock.patch.object(library_import, "write_tags", side_effect=lambda path, meta: None):
+            with self.assertRaises(LibraryImportError):
+                import_to_library(self.source, self.meta, self.library, before_move=before_move)
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.source.is_file())
+        self.assertEqual(self.source.read_bytes(), b"audio-bytes")
+        self.assertEqual(list(self.library.rglob("*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -32,6 +31,8 @@ from duplicate_service import (
     recompute_duplicates,
     record_duplicate_result,
 )
+from file_ops import safe_move
+from job_runtime import RetryableJobError, parse_retry_after
 from library_import import import_to_library
 from metadata_pipeline import (
     evaluate_musicbrainz_candidates,
@@ -58,7 +59,10 @@ _last_mb_request = 0.0
 
 
 class MusicBrainzUnavailable(Exception):
-    pass
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.message = str(message)
+        self.retry_after = retry_after
 
 
 def log(message):
@@ -193,11 +197,13 @@ def unique_quarantine_path(source, reason):
     return candidate
 
 
-def quarantine_file(path, reason, db, sha256=None, title=None, artist=None, album=None, details=None, add_review=True):
+def quarantine_file(path, reason, db, sha256=None, title=None, artist=None, album=None, details=None, add_review=True, move_intent=None):
     destination = unique_quarantine_path(path, reason)
     original = str(path)
     relative = path.relative_to(INBOX).as_posix() if path.is_relative_to(INBOX) else path.name
-    shutil.move(str(path), str(destination))
+    if move_intent is not None:
+        move_intent(path, destination, reason, {"outcome": reason})
+    safe_move(path, destination)
     report = {
         "reason": reason,
         "original_path": original,
@@ -230,33 +236,24 @@ def musicbrainz_lookup(title, artist, duration):
         "https://musicbrainz.org/ws/2/recording/?" + params,
         headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"},
     )
-    last_error = None
-    for attempt in range(3):
-        wait = 1.1 - (time.monotonic() - _last_mb_request)
-        if wait > 0:
-            time.sleep(wait)
-        _last_mb_request = time.monotonic()
-        try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                data = json.loads(response.read().decode("utf-8"))
-            return data.get("recordings", [])
-        except urllib.error.HTTPError as error:
-            if error.code in (429, 500, 502, 503, 504):
-                last_error = f"HTTP {error.code}"
-                if attempt < 2:
-                    time.sleep(1.5 * (2 ** attempt))
-                    continue
-                raise MusicBrainzUnavailable(last_error) from error
-            if error.code == 400:
-                return []
-            raise
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            last_error = str(error)
-            if attempt < 2:
-                time.sleep(1.5 * (2 ** attempt))
-                continue
-            raise MusicBrainzUnavailable(last_error) from error
-    raise MusicBrainzUnavailable(last_error or "unknown error")
+    wait = 1.1 - (time.monotonic() - _last_mb_request)
+    if wait > 0:
+        time.sleep(wait)
+    _last_mb_request = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        return data.get("recordings", [])
+    except urllib.error.HTTPError as error:
+        if error.code in (429, 500, 502, 503, 504):
+            headers = getattr(error, "headers", None)
+            retry_after = parse_retry_after(headers.get("Retry-After") if headers is not None else None)
+            raise MusicBrainzUnavailable(f"MusicBrainz HTTP {error.code}.", retry_after=retry_after) from error
+        if error.code == 400:
+            return []
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise MusicBrainzUnavailable(f"MusicBrainz request failed: {type(error).__name__}.") from error
 
 
 def mb_artist_display(recording):
@@ -412,25 +409,38 @@ def seed_library(db):
             log(f"SEED ERROR {relative}: {type(error).__name__}: {error}")
 
 
-def process_file(path, db, duplicate_config=None):
+def _outcome(code, *, review_id=None, recording_id=None, file_id=None, library_path=None):
+    result = {"outcome": code}
+    if review_id is not None:
+        result["review_id"] = review_id
+    if recording_id is not None:
+        result["recording_id"] = recording_id
+    if file_id is not None:
+        result["file_id"] = file_id
+    if library_path is not None:
+        result["library_path"] = library_path
+    return result
+
+
+def process_file(path, db, duplicate_config=None, move_intent=None):
     try:
         audio = validate_audio(path)
     except Exception as error:
-        quarantine_file(path, "decode_failed", db, details={"error": str(error)})
-        return
+        review_id = quarantine_file(path, "decode_failed", db, details={"error": str(error)}, move_intent=move_intent)
+        return _outcome("decode_failed", review_id=review_id)
     tags = audio["tags"]
     parsed = extract_metadata(path, tags)
     title = parsed.get("title")
     artist = parsed.get("artist_display")
     album = parsed.get("album")
     if not title or not artist:
-        quarantine_file(path, "missing_metadata", db, title=title, artist=artist, album=album, details={"tags_present": sorted(tags.keys())})
-        return
+        review_id = quarantine_file(path, "missing_metadata", db, title=title, artist=artist, album=album, details={"tags_present": sorted(tags.keys())}, move_intent=move_intent)
+        return _outcome("missing_metadata", review_id=review_id)
     try:
         digest = sha256_file(path)
     except Exception as error:
-        quarantine_file(path, "read_failed", db, title=title, artist=artist, album=album, details={"error": str(error)})
-        return
+        review_id = quarantine_file(path, "read_failed", db, title=title, artist=artist, album=album, details={"error": str(error)}, move_intent=move_intent)
+        return _outcome("read_failed", review_id=review_id)
     incoming_version = classify_version(title)
     incoming_candidate = _incoming_version_candidate(
         title,
@@ -446,13 +456,18 @@ def process_file(path, db, duplicate_config=None):
     if duplicate_result:
         record_duplicate_result(db, duplicate_result, source="import")
         duplicate = duplicate_result["matched_file"]
-        quarantine_file(path, "duplicate_exact", db, sha256=digest, title=title, artist=artist, album=album,
-                        details={
-                            "existing_file": duplicate["path"],
-                            "existing_file_id": duplicate["file_id"],
-                            "duplicate_check": duplicate_result,
-                        }, add_review=False)
-        return
+        review_id = quarantine_file(path, "duplicate_exact", db, sha256=digest, title=title, artist=artist, album=album,
+                                    details={
+                                        "existing_file": duplicate["path"],
+                                        "existing_file_id": duplicate["file_id"],
+                                        "duplicate_check": duplicate_result,
+                                    }, add_review=False, move_intent=move_intent)
+        return _outcome(
+            "duplicate_exact",
+            review_id=review_id,
+            file_id=duplicate.get("file_id"),
+            recording_id=duplicate.get("recording_id"),
+        )
     override = db.get_override(digest)
     original_version = classify_version(parsed.get("title") or "")
     if override:
@@ -474,8 +489,8 @@ def process_file(path, db, duplicate_config=None):
         raw_fp = fingerprint_audio(path)
         quality = quality_info(audio["stream"])
     except Exception as error:
-        quarantine_file(path, "fingerprint_failed", db, sha256=digest, title=title, artist=artist, album=album, details={"error": str(error)})
-        return
+        review_id = quarantine_file(path, "fingerprint_failed", db, sha256=digest, title=title, artist=artist, album=album, details={"error": str(error)}, move_intent=move_intent)
+        return _outcome("fingerprint_failed", review_id=review_id)
     new_array = fingerprint_from_raw(raw_fp)
     incoming_candidate = _incoming_version_candidate(
         title, artist, album, version, version_key, audio["duration"], digest, path
@@ -521,12 +536,17 @@ def process_file(path, db, duplicate_config=None):
             db.set_review_status(override["review_id"], "failed", "reprocess stopped by duplicate check")
         decision = duplicate_result["decision"]
         if decision == "duplicate_acoustic":
-            quarantine_file(path, "duplicate_acoustic", db, sha256=digest, title=title, artist=artist, album=album, details=details, add_review=False)
+            review_id = quarantine_file(path, "duplicate_acoustic", db, sha256=digest, title=title, artist=artist, album=album, details=details, add_review=False, move_intent=move_intent)
         elif decision == "review_similar_version":
-            quarantine_file(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details)
+            review_id = quarantine_file(path, "review_similar_version", db, sha256=digest, title=title, artist=artist, album=album, details=details, move_intent=move_intent)
         else:
-            quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details)
-        return
+            review_id = quarantine_file(path, "review_possible_duplicate", db, sha256=digest, title=title, artist=artist, album=album, details=details, move_intent=move_intent)
+        return _outcome(
+            decision,
+            review_id=review_id,
+            file_id=matched.get("file_id"),
+            recording_id=matched.get("recording_id"),
+        )
     if override:
         confidence = "manual_review"
         om = override["metadata"]
@@ -561,20 +581,23 @@ def process_file(path, db, duplicate_config=None):
             search_artist = (split_artists(artist) or [artist])[0]
             recordings = musicbrainz_lookup(title, search_artist, audio["duration"])
         except MusicBrainzUnavailable as error:
-            log(f"RETRY {path.name}: MusicBrainz unavailable: {error}")
-            _seen.pop(str(path), None)
-            return
+            log(f"RETRY {path.name}: MusicBrainz unavailable")
+            raise RetryableJobError(
+                "upstream_unavailable",
+                "MusicBrainz temporarily unavailable.",
+                retry_after=error.retry_after,
+            ) from error
         evaluation = evaluate_musicbrainz_candidates(parsed, version, audio["duration"], recordings)
         decision = evaluation["decision"]
         if not evaluation["recording"]:
-            quarantine_file(path, "metadata_review", db, sha256=digest, title=title, artist=artist, album=album,
-                            details={
-                                "version": version,
-                                "musicbrainz_results": len(recordings),
-                                "duration": audio["duration"],
-                                "metadata_decision": decision,
-                            })
-            return
+            review_id = quarantine_file(path, "metadata_review", db, sha256=digest, title=title, artist=artist, album=album,
+                                        details={
+                                            "version": version,
+                                            "musicbrainz_results": len(recordings),
+                                            "duration": audio["duration"],
+                                            "metadata_decision": decision,
+                                        }, move_intent=move_intent)
+            return _outcome("metadata_review", review_id=review_id)
         meta = build_meta_from_mb(
             version["base_title"],
             title,
@@ -588,27 +611,27 @@ def process_file(path, db, duplicate_config=None):
     if collision:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess stopped: version collision")
-        quarantine_file(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
-                        details={
-                            "version_key": final_version_key,
-                            "existing": _existing_version_candidate(collision),
-                            "incoming": _incoming_version_candidate(
-                                meta["title"],
-                                meta["artist_display"],
-                                meta.get("album"),
-                                version,
-                                final_version_key,
-                                audio["duration"],
-                                digest,
-                                path,
-                            ),
-                            "existing_file": collision["path"],
-                            "existing_title": collision["title"],
-                            "metadata_decision": decision,
-                        })
-        return
+        review_id = quarantine_file(path, "review_version_collision", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"),
+                                    details={
+                                        "version_key": final_version_key,
+                                        "existing": _existing_version_candidate(collision),
+                                        "incoming": _incoming_version_candidate(
+                                            meta["title"],
+                                            meta["artist_display"],
+                                            meta.get("album"),
+                                            version,
+                                            final_version_key,
+                                            audio["duration"],
+                                            digest,
+                                            path,
+                                        ),
+                                        "existing_file": collision["path"],
+                                        "existing_title": collision["title"],
+                                        "metadata_decision": decision,
+                                    }, move_intent=move_intent)
+        return _outcome("review_version_collision", review_id=review_id)
     try:
-        final_path = import_to_library(path, meta, LIBRARY)
+        final_path = import_to_library(path, meta, LIBRARY, before_move=move_intent)
     except Exception as error:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess import failed")
@@ -617,11 +640,11 @@ def process_file(path, db, duplicate_config=None):
             "metadata_decision": decision,
         }
         if path.exists():
-            quarantine_file(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details)
-        else:
-            db.add_history(path.name, None, digest, "import_failed_after_move", note=json.dumps(details, ensure_ascii=False)[:2000])
-            log(f"ERROR import failed after source move: {details}")
-        return
+            review_id = quarantine_file(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details, move_intent=move_intent)
+            return _outcome("import_failed", review_id=review_id)
+        db.add_history(path.name, None, digest, "import_failed_after_move", note=json.dumps(details, ensure_ascii=False)[:2000])
+        log(f"ERROR import failed after source move: {details}")
+        return _outcome("import_failed_after_move")
     relative_library_path = final_path.relative_to(LIBRARY).as_posix()
     file_info = {
         "path": relative_library_path,
@@ -646,6 +669,13 @@ def process_file(path, db, duplicate_config=None):
     outcome = "imported_manual" if override else "imported"
     db.add_history(path.relative_to(INBOX).as_posix(), None, digest, outcome, recording_id=ids["recording_id"], file_id=ids["file_id"], note=json.dumps({"library_path": relative_library_path, "mb_recording_id": meta.get("mb_recording_id"), "confidence": confidence, "metadata_decision": decision}, ensure_ascii=False))
     log(f"IMPORTED {relative_library_path} as {meta['artist_display']} - {meta['title']} [{version['version_type']}]")
+    return _outcome(
+        outcome,
+        review_id=override.get("review_id") if override else None,
+        recording_id=ids["recording_id"],
+        file_id=ids["file_id"],
+        library_path=relative_library_path,
+    )
 
 
 def list_review(db):

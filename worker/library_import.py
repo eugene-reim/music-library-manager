@@ -31,7 +31,7 @@ def _destination_for(library_root, relative_path, digest):
         index += 1
 
 
-def import_to_library(source, meta, library_root):
+def import_to_library(source, meta, library_root, before_move=None):
     source = Path(source)
     library_root = Path(library_root)
     if not source.is_file():
@@ -59,6 +59,12 @@ def import_to_library(source, meta, library_root):
         if not destination.parent.resolve().is_relative_to(root_resolved):
             _remove_empty_dirs(created_dirs)
             raise LibraryImportError("library path escapes the library root")
+        if before_move is not None:
+            try:
+                before_move(source, destination, "library", None)
+            except Exception as error:
+                _remove_empty_dirs(created_dirs)
+                raise LibraryImportError(f"move intent failed: {type(error).__name__}: {error}") from error
         try:
             safe_move(source, destination)
             return destination
