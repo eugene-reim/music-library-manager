@@ -451,6 +451,8 @@ CREATE TABLE IF NOT EXISTS yandex_playlist_runs (
     error_summary TEXT,
     snapshot_hash TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_yandex_playlist_single_running
+    ON yandex_playlist_runs(playlist_id) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS idx_yandex_playlist_runs_playlist
     ON yandex_playlist_runs(playlist_id, status);
 CREATE TABLE IF NOT EXISTS yandex_playlist_changes (
