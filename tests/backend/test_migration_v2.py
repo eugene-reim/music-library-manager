@@ -362,6 +362,141 @@ def test_sources_can_link_to_quality_upgrade_and_reject_orphans(tmp_path):
         connection.close()
 
 
+def test_legacy_yandex_data_maps_to_sync_tables_without_removing_old_tables(tmp_path):
+    database_path = tmp_path / "sync.sqlite3"
+    create_worker_catalog(database_path)
+    config = make_alembic_config(database_path)
+
+    command.upgrade(config, "head")
+
+    connection = sqlite3.connect(database_path)
+    connection.row_factory = sqlite3.Row
+    try:
+        runs = {
+            row["id"]: dict(row)
+            for row in connection.execute("SELECT * FROM sync_run ORDER BY id").fetchall()
+        }
+        assert set(runs) == {"legacy-playlist-run-10", "legacy-playlist-run-11"}
+        first_run = runs["legacy-playlist-run-10"]
+        assert first_run["connection_id"] == "default"
+        assert first_run["playlist_uuid"] == "lk.test"
+        assert first_run["status"] == "succeeded"
+        assert first_run["started_at"] == STAMP
+        assert first_run["finished_at"] == STAMP
+        assert first_run["added_count"] == 2
+        assert first_run["removed_count"] == 1
+        assert first_run["moved_count"] == 3
+        assert first_run["snapshot_hash"] == "hash-10"
+        assert first_run["legacy_playlist_run_id"] == 10
+        assert first_run["matched_count"] == 0
+        assert first_run["missing_count"] == 0
+        assert first_run["uncertain_count"] == 0
+        failed_run = runs["legacy-playlist-run-11"]
+        assert failed_run["status"] == "failed"
+        assert failed_run["error_code"] == "stale_run"
+        assert failed_run["error_summary"] == "stale"
+
+        items = {
+            row["track_id"]: dict(row)
+            for row in connection.execute("SELECT * FROM sync_item ORDER BY track_id").fetchall()
+        }
+        assert set(items) == {"101:201", "102:202", "103:203", "104:204"}
+        present = items["101:201"]
+        assert present["status"] == "present"
+        assert present["run_id"] is None
+        assert present["connection_id"] == "default"
+        assert present["playlist_uuid"] == "lk.test"
+        assert present["legacy_playlist_id"] == 1
+        assert present["title"] == "Present Track"
+        assert present["artists_json"] == '["Artist"]'
+        assert present["album"] == "Album"
+        assert present["duration_ms"] == 200000
+        assert present["album_id"] == "alb1"
+        assert present["isrc"] == "isrc1"
+        assert present["position"] == 1
+        assert present["available"] == 1
+        assert present["first_seen_at"] == STAMP
+        assert present["last_seen_at"] == STAMP
+        assert present["metadata_hash"] == "mh1"
+        assert items["102:202"]["status"] == "uncertain_match"
+        assert items["103:203"]["status"] == "removed_from_favorites"
+        assert items["104:204"]["status"] == "source_unavailable"
+
+        assert connection.execute("SELECT COUNT(*) FROM yandex_playlist_items").fetchone()[0] == 4
+        assert connection.execute("SELECT COUNT(*) FROM yandex_playlist_runs").fetchone()[0] == 2
+        assert connection.execute("SELECT COUNT(*) FROM yandex_playlist_changes").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM yandex_playlist_acquisitions").fetchone()[0] == 4
+        old_item = connection.execute(
+            "SELECT title, metadata_hash FROM yandex_playlist_items WHERE track_id='101:201'"
+        ).fetchone()
+        assert old_item["title"] == "Present Track"
+        assert old_item["metadata_hash"] == "mh1"
+    finally:
+        connection.close()
+
+
+def test_sync_tables_enforce_status_and_uniqueness_constraints(tmp_path):
+    database_path = tmp_path / "sync-constraints.sqlite3"
+    config = make_alembic_config(database_path)
+    command.upgrade(config, "head")
+    connection = sqlite3.connect(database_path)
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_run(id, status, started_at, created_at) VALUES('bad', 'unknown', ?, ?)",
+                (STAMP, STAMP),
+            )
+        connection.rollback()
+        connection.execute(
+            "INSERT INTO sync_run(id, connection_id, status, started_at, created_at) "
+            "VALUES('run-1', 'default', 'running', ?, ?)",
+            (STAMP, STAMP),
+        )
+        connection.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_item(run_id, track_id, status, created_at) "
+                "VALUES('run-1', 't1', 'invalid', ?)",
+                (STAMP,),
+            )
+        connection.rollback()
+        connection.execute(
+            "INSERT INTO sync_item(run_id, track_id, status, created_at) "
+            "VALUES('run-1', 't1', 'missing', ?)",
+            (STAMP,),
+        )
+        connection.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_item(run_id, track_id, status, created_at) "
+                "VALUES('run-1', 't1', 'missing', ?)",
+                (STAMP,),
+            )
+        connection.rollback()
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_item(track_id, status, created_at) VALUES('t2', 'missing', ?)",
+                (STAMP,),
+            )
+        connection.rollback()
+        connection.execute(
+            "INSERT INTO sync_item(playlist_uuid, track_id, status, created_at) "
+            "VALUES('lk.test', 't2', 'missing', ?)",
+            (STAMP,),
+        )
+        connection.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_item(playlist_uuid, track_id, status, created_at) "
+                "VALUES('lk.test', 't2', 'missing', ?)",
+                (STAMP,),
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+
+
 def test_migration_refuses_duplicate_active_files_without_deleting_rows(tmp_path):
     database_path = tmp_path / "duplicates.sqlite3"
     connection = sqlite3.connect(database_path)

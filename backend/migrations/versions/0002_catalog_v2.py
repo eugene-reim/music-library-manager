@@ -367,8 +367,90 @@ def upgrade() -> None:
 
 
 def _migrate_legacy_sync_data() -> None:
-    # Filled by the sync migration task.
-    return None
+    tables = _tables()
+    if {"yandex_playlist_runs", "yandex_playlists"}.issubset(tables):
+        op.execute(
+            """
+            INSERT OR IGNORE INTO sync_run (
+                id, connection_id, playlist_uuid, status, started_at, heartbeat_at,
+                finished_at, added_count, removed_count, moved_count, matched_count,
+                missing_count, uncertain_count, error_code, error_summary, snapshot_hash,
+                legacy_playlist_run_id, created_at
+            )
+            SELECT
+                'legacy-playlist-run-' || r.id,
+                'default',
+                p.playlist_uuid,
+                CASE
+                    WHEN r.status IN ('running', 'succeeded', 'failed', 'cancelled') THEN r.status
+                    ELSE 'failed'
+                END,
+                r.started_at,
+                r.heartbeat_at,
+                r.finished_at,
+                COALESCE(r.added_count, 0),
+                COALESCE(r.removed_count, 0),
+                COALESCE(r.moved_count, 0),
+                0, 0, 0,
+                r.error_code,
+                r.error_summary,
+                r.snapshot_hash,
+                r.id,
+                COALESCE(r.started_at, '')
+            FROM yandex_playlist_runs r
+            LEFT JOIN yandex_playlists p ON p.id = r.playlist_id
+            """
+        )
+
+    if {"yandex_playlist_items", "yandex_playlists"}.issubset(tables):
+        has_acquisitions = "yandex_playlist_acquisitions" in tables
+        acquisition_join = (
+            "LEFT JOIN yandex_playlist_acquisitions a "
+            "ON a.playlist_id = i.playlist_id AND a.track_id = i.track_id"
+            if has_acquisitions
+            else ""
+        )
+        acquisition_status = "a.status" if has_acquisitions else "NULL"
+        op.execute(
+            f"""
+            INSERT OR IGNORE INTO sync_item (
+                connection_id, playlist_uuid, track_id, status, title, artists_json,
+                album, duration_ms, album_id, isrc, position, available,
+                first_seen_at, last_seen_at, removed_at, metadata_hash,
+                legacy_playlist_id, created_at, updated_at
+            )
+            SELECT
+                'default',
+                p.playlist_uuid,
+                i.track_id,
+                CASE
+                    WHEN i.present = 0 OR i.removed_at IS NOT NULL THEN 'removed_from_favorites'
+                    WHEN i.available = 0 THEN 'source_unavailable'
+                    WHEN {acquisition_status} = 'review' THEN 'uncertain_match'
+                    WHEN {acquisition_status} IN ('exists', 'downloaded') THEN 'present'
+                    WHEN {acquisition_status} = 'restricted' THEN 'source_unavailable'
+                    ELSE 'missing'
+                END,
+                i.title,
+                COALESCE(i.artists_json, '[]'),
+                i.album,
+                i.duration_ms,
+                i.album_id,
+                i.isrc,
+                i.position,
+                COALESCE(i.available, 1),
+                i.first_seen_at,
+                i.last_seen_at,
+                i.removed_at,
+                i.metadata_hash,
+                i.playlist_id,
+                COALESCE(i.first_seen_at, ''),
+                i.last_seen_at
+            FROM yandex_playlist_items i
+            JOIN yandex_playlists p ON p.id = i.playlist_id
+            {acquisition_join}
+            """
+        )
 
 
 def downgrade() -> None:
