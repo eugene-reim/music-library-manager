@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_PATTERNS = [
     ("slowed", r"\bslowed(?:\s+down)?\b|\bslowed\s*\+\s*reverb\b"),
@@ -403,6 +403,93 @@ CREATE TABLE IF NOT EXISTS manual_overrides (
 );
 """
 
+YANDEX_PLAYLIST_SCHEMA = """
+CREATE TABLE IF NOT EXISTS yandex_playlists (
+    id INTEGER PRIMARY KEY,
+    playlist_uuid TEXT NOT NULL UNIQUE,
+    title TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    poll_interval_seconds INTEGER NOT NULL DEFAULT 3600,
+    status TEXT NOT NULL DEFAULT 'active',
+    last_checked_at TEXT,
+    last_success_at TEXT,
+    last_error_code TEXT,
+    last_error_summary TEXT,
+    last_snapshot_hash TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS yandex_playlist_items (
+    playlist_id INTEGER NOT NULL REFERENCES yandex_playlists(id) ON DELETE CASCADE,
+    track_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    title TEXT,
+    artists_json TEXT NOT NULL DEFAULT '[]',
+    album TEXT,
+    duration_ms INTEGER,
+    album_id TEXT,
+    isrc TEXT,
+    available INTEGER NOT NULL DEFAULT 1,
+    present INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    removed_at TEXT,
+    metadata_hash TEXT,
+    PRIMARY KEY(playlist_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_yandex_playlist_items_present
+    ON yandex_playlist_items(playlist_id, present, position);
+CREATE TABLE IF NOT EXISTS yandex_playlist_runs (
+    id INTEGER PRIMARY KEY,
+    playlist_id INTEGER NOT NULL REFERENCES yandex_playlists(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT,
+    finished_at TEXT,
+    added_count INTEGER NOT NULL DEFAULT 0,
+    removed_count INTEGER NOT NULL DEFAULT 0,
+    moved_count INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    error_summary TEXT,
+    snapshot_hash TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_yandex_playlist_single_running
+    ON yandex_playlist_runs(playlist_id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS idx_yandex_playlist_runs_playlist
+    ON yandex_playlist_runs(playlist_id, status);
+CREATE TABLE IF NOT EXISTS yandex_playlist_changes (
+    id INTEGER PRIMARY KEY,
+    playlist_id INTEGER NOT NULL REFERENCES yandex_playlists(id) ON DELETE CASCADE,
+    run_id INTEGER NOT NULL REFERENCES yandex_playlist_runs(id) ON DELETE CASCADE,
+    track_id TEXT NOT NULL,
+    change_type TEXT NOT NULL,
+    old_position INTEGER,
+    new_position INTEGER,
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_yandex_playlist_changes_run
+    ON yandex_playlist_changes(run_id, id);
+CREATE TABLE IF NOT EXISTS yandex_playlist_acquisitions (
+    id INTEGER PRIMARY KEY,
+    playlist_id INTEGER NOT NULL REFERENCES yandex_playlists(id) ON DELETE CASCADE,
+    track_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    source_url TEXT,
+    quality_label TEXT,
+    sha256 TEXT,
+    inbox_path TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT,
+    last_error_summary TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(playlist_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_yandex_playlist_acquisitions_status
+    ON yandex_playlist_acquisitions(playlist_id, status);
+"""
+
 
 class CatalogDB:
     def __init__(self, path):
@@ -412,8 +499,32 @@ class CatalogDB:
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
-        self.conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
+        self.migrate()
         self.conn.commit()
+
+    def _schema_version(self):
+        row = self.conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+        return int(row["value"]) if row and str(row["value"]).isdigit() else 0
+
+    def migrate(self):
+        version = self._schema_version()
+        if version == 0:
+            self.conn.executescript(YANDEX_PLAYLIST_SCHEMA)
+            self.conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            return SCHEMA_VERSION
+        if version < SCHEMA_VERSION:
+            if version < 2:
+                self.conn.executescript(YANDEX_PLAYLIST_SCHEMA)
+            self.conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(SCHEMA_VERSION),),
+            )
+            return SCHEMA_VERSION
+        return version
 
     def close(self):
         self.conn.close()

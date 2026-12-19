@@ -1,0 +1,497 @@
+import hashlib
+import json
+import os
+import stat
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from yandex_music_client import (
+    DeviceCode,
+    HttpResponse,
+    Token,
+    YandexAuthError,
+    YandexMusicClient,
+    YandexOAuthClient,
+    YandexProtocolError,
+    YandexRateLimitError,
+    YandexRestrictedError,
+    YandexUnavailableError,
+    _SafeRedirectHandler,
+    load_token_file,
+    save_token_file,
+)
+
+
+def json_response(payload, status=200, headers=None):
+    return HttpResponse(
+        status=status,
+        headers=headers or {"Content-Type": "application/json"},
+        body=json.dumps(payload).encode("utf-8"),
+    )
+
+
+class FakeTransport:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def request(self, method, url, *, headers=None, params=None, form=None, timeout=30):
+        self.requests.append(
+            {
+                "method": method,
+                "url": url,
+                "headers": headers or {},
+                "params": params,
+                "form": form,
+                "timeout": timeout,
+            }
+        )
+        if not self.responses:
+            raise AssertionError(f"unexpected request: {method} {url}")
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class TokenFileTests(unittest.TestCase):
+    def test_roundtrip_sets_private_permissions_and_hides_tokens_in_repr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "secrets" / "yandex-token.json"
+            token = Token(
+                access_token="access-secret-value",
+                refresh_token="refresh-secret-value",
+                expires_in=3600,
+                token_type="bearer",
+                obtained_at=100.0,
+            )
+            save_token_file(path, token)
+
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            loaded = load_token_file(path)
+            self.assertEqual(loaded.access_token, "access-secret-value")
+            self.assertEqual(loaded.refresh_token, "refresh-secret-value")
+            self.assertEqual(loaded.expires_in, 3600)
+            self.assertEqual(loaded.obtained_at, 100.0)
+            self.assertNotIn("access-secret-value", repr(loaded))
+            self.assertNotIn("refresh-secret-value", repr(loaded))
+
+    def test_missing_token_file_raises_safe_auth_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(YandexAuthError):
+                load_token_file(Path(tmp) / "missing.json")
+
+    def test_invalid_token_file_does_not_echo_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_text('{"access_token": "leaky-secret", bad}', encoding="utf-8")
+            with self.assertRaises(YandexAuthError) as caught:
+                load_token_file(path)
+            self.assertNotIn("leaky-secret", str(caught.exception))
+
+    def test_rejects_group_or_world_readable_token_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token.json"
+            save_token_file(path, Token(access_token="secret-value"))
+            os.chmod(path, 0o644)
+            with self.assertRaises(YandexAuthError):
+                load_token_file(path)
+
+    def test_creates_private_parent_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "first" / "second" / "token.json"
+            save_token_file(path, Token(access_token="secret-value"))
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(path.parent.parent.stat().st_mode), 0o700)
+
+
+class OAuthDeviceFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.on_code_calls = []
+
+    def client(self, transport):
+        return YandexOAuthClient(
+            transport,
+            client_id="test-client",
+            client_secret="test-client-secret",
+            clock=self.clock.clock,
+            sleep=self.clock.sleep,
+            device_id="fixed-device",
+            device_name="Test Device",
+        )
+
+    def test_requests_device_code_and_polls_until_token(self):
+        transport = FakeTransport([
+            json_response({
+                "device_code": "device-secret-code",
+                "user_code": "ABCD-EFGH",
+                "verification_url": "https://oauth.yandex.ru/device",
+                "expires_in": 600,
+                "interval": 5,
+            }),
+            json_response({"error": "authorization_pending"}, status=400),
+            json_response({
+                "access_token": "oauth-access-token",
+                "refresh_token": "oauth-refresh-token",
+                "expires_in": 31536000,
+                "token_type": "bearer",
+            }),
+        ])
+        client = self.client(transport)
+
+        def on_code(code):
+            self.on_code_calls.append(code)
+
+        token = client.device_auth(on_code)
+
+        self.assertEqual(token.access_token, "oauth-access-token")
+        self.assertEqual(token.refresh_token, "oauth-refresh-token")
+        self.assertEqual(self.on_code_calls[0].user_code, "ABCD-EFGH")
+        self.assertEqual(self.on_code_calls[0].verification_url, "https://oauth.yandex.ru/device")
+        self.assertEqual(self.clock.sleeps, [5])
+        first = transport.requests[0]
+        self.assertEqual(first["method"], "POST")
+        self.assertEqual(first["url"], "https://oauth.yandex.ru/device/code")
+        self.assertEqual(first["form"]["client_id"], "test-client")
+        self.assertEqual(first["form"]["device_id"], "fixed-device")
+        self.assertEqual(first["form"]["device_name"], "Test Device")
+        poll = transport.requests[1]
+        self.assertEqual(poll["url"], "https://oauth.yandex.ru/token")
+        self.assertEqual(poll["form"]["grant_type"], "device_code")
+        self.assertEqual(poll["form"]["code"], "device-secret-code")
+        self.assertNotIn("device-secret-code", repr(self.on_code_calls[0]))
+
+    def test_times_out_without_successful_poll(self):
+        transport = FakeTransport([
+            json_response({
+                "device_code": "device-code",
+                "user_code": "CODE",
+                "verification_url": "https://oauth.yandex.ru/device",
+                "expires_in": 10,
+                "interval": 5,
+            }),
+            json_response({"error": "authorization_pending"}, status=400),
+            json_response({"error": "authorization_pending"}, status=400),
+            json_response({"error": "authorization_pending"}, status=400),
+        ])
+        client = self.client(transport)
+        with self.assertRaises(YandexAuthError):
+            client.device_auth(lambda code: None)
+        self.assertGreaterEqual(len(transport.requests), 3)
+
+    def test_oauth_error_raises_without_echoing_secret(self):
+        transport = FakeTransport([
+            json_response({
+                "device_code": "device-code",
+                "user_code": "CODE",
+                "verification_url": "https://oauth.yandex.ru/device",
+                "expires_in": 10,
+                "interval": 5,
+            }),
+            json_response({"error": "access_denied", "error_description": "token=leaky"}, status=400),
+        ])
+        client = self.client(transport)
+        with self.assertRaises(YandexAuthError) as caught:
+            client.device_auth(lambda code: None)
+        self.assertNotIn("leaky", str(caught.exception))
+
+    def test_oauth_slow_down_increases_poll_interval_and_continues(self):
+        transport = FakeTransport([
+            json_response({
+                "device_code": "device-code",
+                "user_code": "CODE",
+                "verification_url": "https://oauth.yandex.ru/device",
+                "expires_in": 60,
+                "interval": 5,
+            }),
+            json_response({"error": "slow_down"}, status=400),
+            json_response({"error": "authorization_pending"}, status=400),
+            json_response({"access_token": "access-token"}),
+        ])
+        token = self.client(transport).device_auth(lambda code: None)
+        self.assertEqual(token.access_token, "access-token")
+        self.assertEqual(self.clock.sleeps, [10, 10])
+
+
+class YandexMusicClientTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def client(self, transport, max_retries=2):
+        return YandexMusicClient(
+            transport,
+            "token-secret-value",
+            sleep=self.clock.sleep,
+            max_retries=max_retries,
+            retry_base_seconds=0.5,
+        )
+
+    def test_fetches_playlist_and_normalizes_track_metadata(self):
+        transport = FakeTransport([
+            json_response({
+                "result": {
+                    "title": "My Playlist",
+                    "tracks": [
+                        {"id": 101, "album_id": 201},
+                        {"id": 102, "album_id": 202},
+                    ],
+                }
+            }),
+            json_response({
+                "result": [
+                    {
+                        "id": 101,
+                        "title": "Song A",
+                        "artists": [{"name": "Artist A"}, {"name": "Artist B"}],
+                        "albums": [{"id": 201, "title": "Album A"}],
+                        "duration_ms": 200000,
+                        "available": True,
+                        "isrc": "ISRC1",
+                    },
+                    {
+                        "id": 102,
+                        "title": "Song B",
+                        "artists": [{"name": "Artist C"}],
+                        "albums": [],
+                        "duration_ms": 180000,
+                        "available": False,
+                    },
+                ]
+            }),
+        ])
+        snapshot = self.client(transport).fetch_playlist("lk.test-playlist")
+
+        self.assertEqual(snapshot.playlist_uuid, "lk.test-playlist")
+        self.assertEqual(snapshot.title, "My Playlist")
+        self.assertEqual(len(snapshot.tracks), 2)
+        first = snapshot.tracks[0]
+        self.assertEqual(first.track_id, "101:201")
+        self.assertEqual(first.position, 0)
+        self.assertEqual(first.title, "Song A")
+        self.assertEqual(first.artists, ("Artist A", "Artist B"))
+        self.assertEqual(first.album, "Album A")
+        self.assertEqual(first.duration_ms, 200000)
+        self.assertEqual(first.album_id, "201")
+        self.assertTrue(first.available)
+        self.assertEqual(first.isrc, "ISRC1")
+        second = snapshot.tracks[1]
+        self.assertEqual(second.track_id, "102:202")
+        self.assertFalse(second.available)
+        self.assertEqual(second.album, None)
+
+        playlist_request = transport.requests[0]
+        self.assertEqual(playlist_request["method"], "GET")
+        self.assertTrue(playlist_request["url"].endswith("/playlist/lk.test-playlist"))
+        self.assertEqual(playlist_request["headers"]["Authorization"], "OAuth token-secret-value")
+        self.assertEqual(playlist_request["headers"]["X-Yandex-Music-Client"], "YandexMusicAndroid/24023621")
+        tracks_request = transport.requests[1]
+        self.assertEqual(tracks_request["method"], "POST")
+        self.assertTrue(tracks_request["url"].endswith("/tracks"))
+        self.assertIn(("track-ids", "101:201"), tracks_request["form"])
+        self.assertIn(("track-ids", "102:202"), tracks_request["form"])
+        self.assertNotIn("token-secret-value", repr(snapshot))
+
+    def test_retries_rate_limit_and_server_errors_with_bounded_attempts(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "1"}, b"{}"),
+            HttpResponse(500, {}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=2).fetch_playlist("lk.retry")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(len(transport.requests), 3)
+        self.assertEqual(self.clock.sleeps, [1.0, 1.0])
+
+    def test_auth_error_is_not_retried(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                transport = FakeTransport([HttpResponse(status, {}, b'{"error":"unauthorized"}')])
+                with self.assertRaises(YandexAuthError) as caught:
+                    self.client(transport).fetch_playlist("lk.auth")
+                self.assertEqual(len(transport.requests), 1)
+                self.assertNotIn("token-secret-value", str(caught.exception))
+
+    def test_exhausted_rate_limit_and_server_retries_are_bounded(self):
+        rate_transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "1"}, b"{}"),
+            HttpResponse(429, {}, b"{}"),
+        ])
+        with self.assertRaises(YandexRateLimitError):
+            self.client(rate_transport, max_retries=1).fetch_playlist("lk.rate")
+        self.assertEqual(len(rate_transport.requests), 2)
+
+        server_transport = FakeTransport([
+            HttpResponse(500, {}, b"{}"),
+            HttpResponse(502, {}, b"{}"),
+        ])
+        with self.assertRaises(YandexUnavailableError):
+            self.client(server_transport, max_retries=1).fetch_playlist("lk.server")
+        self.assertEqual(len(server_transport.requests), 2)
+
+    def test_retry_after_header_is_capped(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "999999"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=1).fetch_playlist("lk.cap")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [300.0])
+
+    def test_malformed_json_raises_protocol_error(self):
+        transport = FakeTransport([HttpResponse(200, {}, b"not-json")])
+        with self.assertRaises(YandexProtocolError):
+            self.client(transport).fetch_playlist("lk.bad")
+
+    def test_download_track_selects_best_non_preview_option_and_resolves_direct_url(self):
+        info = [
+            {"codec": "mp3", "bitrate_in_kbps": 128, "preview": False, "download_info_url": "https://storage.mds.yandex.net/128"},
+            {"codec": "aac", "bitrate_in_kbps": 256, "preview": False, "download_info_url": "https://storage.mds.yandex.net/aac"},
+            {"codec": "mp3", "bitrate_in_kbps": 320, "preview": True, "download_info_url": "https://storage.mds.yandex.net/preview"},
+            {"codec": "mp3", "bitrate_in_kbps": 320, "preview": False, "download_info_url": "https://storage.mds.yandex.net/320"},
+        ]
+        xml = (
+            b"<download-info><host>music.yandex.net</host><path>/get/path/file.mp3</path>"
+            b"<ts>12345</ts><s>signed</s></download-info>"
+        )
+        transport = FakeTransport([
+            json_response({"result": info}),
+            HttpResponse(200, {"Content-Type": "application/xml"}, xml),
+            HttpResponse(200, {"Content-Type": "audio/mpeg"}, b"ID3-music-bytes"),
+        ])
+        payload = self.client(transport).download_track("101:201")
+
+        expected_sign = hashlib.md5(
+            ("XGRlBW9FXlekgbPrRHuSiA" + "get/path/file.mp3" + "signed").encode("utf-8"),
+            usedforsecurity=False,
+        ).hexdigest()
+        expected_url = f"https://music.yandex.net/get-mp3/{expected_sign}/12345/get/path/file.mp3"
+        self.assertEqual(payload.data, b"ID3-music-bytes")
+        self.assertEqual(payload.extension, ".mp3")
+        self.assertEqual(payload.quality_label, "mp3_320")
+        self.assertEqual(payload.source_url, "https://music.yandex.ru/track/101")
+        self.assertEqual(transport.requests[0]["url"], "https://api.music.yandex.net/tracks/101:201/download-info")
+        self.assertEqual(transport.requests[1]["url"], "https://storage.mds.yandex.net/320")
+        self.assertEqual(transport.requests[2]["url"], expected_url)
+
+    def test_download_info_url_must_be_https_yandex_host_without_userinfo(self):
+        bad_urls = [
+            "http://storage.mds.yandex.net/320",
+            "https://evil.example/320",
+            "https://user:pass@storage.mds.yandex.net/320",
+        ]
+        for url in bad_urls:
+            with self.subTest(url=url):
+                transport = FakeTransport([
+                    json_response({
+                        "result": [
+                            {"codec": "mp3", "bitrate_in_kbps": 320, "preview": False, "download_info_url": url},
+                        ]
+                    })
+                ])
+                with self.assertRaises(YandexProtocolError):
+                    self.client(transport).download_track("101:201")
+                self.assertEqual(len(transport.requests), 1)
+
+    def test_download_xml_rejects_untrusted_host_and_malformed_fields(self):
+        xml_bad_host = (
+            b"<download-info><host>evil.example</host><path>/get/file.mp3</path>"
+            b"<ts>12345</ts><s>signed</s></download-info>"
+        )
+        xml_missing_fields = b"<download-info><host>music.yandex.net</host><path>/get/file.mp3</path></download-info>"
+        xml_oversized = (
+            b"<download-info><host>music.yandex.net</host><path>/get/file.mp3</path>"
+            b"<ts>12345</ts><s>signed</s></download-info>" + b" " * 1_100_000
+        )
+        for xml in (xml_bad_host, xml_missing_fields, xml_oversized):
+            with self.subTest(xml=xml[:60]):
+                transport = FakeTransport([
+                    json_response({
+                        "result": [
+                            {"codec": "mp3", "bitrate_in_kbps": 320, "preview": False, "download_info_url": "https://storage.mds.yandex.net/320"},
+                        ]
+                    }),
+                    HttpResponse(200, {"Content-Type": "application/xml"}, xml),
+                ])
+                with self.assertRaises(YandexProtocolError):
+                    self.client(transport).download_track("101:201")
+                self.assertEqual(len(transport.requests), 2)
+
+    def test_cdn_auth_errors_are_unavailable_not_oauth_failure(self):
+        option = {"result": [
+            {"codec": "mp3", "bitrate_in_kbps": 320, "preview": False, "download_info_url": "https://storage.mds.yandex.net/320"},
+        ]}
+        xml = (
+            b"<download-info><host>music.yandex.net</host><path>/get/path/file.mp3</path>"
+            b"<ts>12345</ts><s>signed</s></download-info>"
+        )
+        for status in (401, 403):
+            with self.subTest(target="xml", status=status):
+                xml_transport = FakeTransport([
+                    json_response(option),
+                    HttpResponse(status, {}, b"forbidden"),
+                ])
+                with self.assertRaises(YandexUnavailableError):
+                    self.client(xml_transport).download_track("101:201")
+                self.assertEqual(len(xml_transport.requests), 2)
+            with self.subTest(target="mp3", status=status):
+                mp3_transport = FakeTransport([
+                    json_response(option),
+                    HttpResponse(200, {"Content-Type": "application/xml"}, xml),
+                    HttpResponse(status, {}, b"forbidden"),
+                ])
+                with self.assertRaises(YandexUnavailableError):
+                    self.client(mp3_transport).download_track("101:201")
+                self.assertEqual(len(mp3_transport.requests), 3)
+
+    def test_safe_redirect_handler_refuses_cross_host_and_http_redirects(self):
+        handler = _SafeRedirectHandler()
+        request = urllib.request.Request(
+            "https://api.music.yandex.net/tracks",
+            headers={"Authorization": "OAuth secret"},
+        )
+        for target in (
+            "https://evil.example/tracks",
+            "http://api.music.yandex.net/tracks",
+        ):
+            with self.subTest(target=target):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    handler.redirect_request(request, None, 302, "Found", {}, target)
+                caught.exception.close()
+
+    def test_preview_only_track_is_restricted(self):
+        transport = FakeTransport([
+            json_response({
+                "result": [
+                    {"codec": "mp3", "bitrate_in_kbps": 128, "preview": True, "download_info_url": "https://storage.example/preview"},
+                ]
+            })
+        ])
+        with self.assertRaises(YandexRestrictedError):
+            self.client(transport).download_track("101:201")
+        self.assertEqual(len(transport.requests), 1)
+
+    def test_missing_available_download_info_is_restricted(self):
+        transport = FakeTransport([json_response({"result": []})])
+        with self.assertRaises(YandexRestrictedError):
+            self.client(transport).download_track("101:201")
+
+
+if __name__ == "__main__":
+    unittest.main()
