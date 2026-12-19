@@ -605,6 +605,26 @@ class PlaylistMonitorTests(unittest.TestCase):
         self.assertTrue(acquisition["inbox_path"].endswith("-2.mp3"))
         self.assertEqual((self.inbox / acquisition["inbox_path"]).read_bytes(), b"audio-101:201")
 
+    def test_heartbeat_advances_during_acquisition_progress(self):
+        snapshot = make_snapshot("lk.test", [
+            make_track("101:201", "Song A", position=0),
+            make_track("102:202", "Song B", position=1),
+        ])
+        client = FakeMusicClient([snapshot])
+        ticks = {"value": 0}
+
+        def time_fn():
+            ticks["value"] += 1
+            return f"2026-01-01T00:{ticks['value']:02d}:00+00:00"
+
+        result = poll_playlist(self.db, "lk.test", client, self.inbox, time_fn=time_fn)
+        self.assertEqual(result["status"], "succeeded")
+        run = self.db.conn.execute(
+            "SELECT started_at, heartbeat_at FROM yandex_playlist_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertLess(run["started_at"], run["heartbeat_at"])
+        self.assertGreaterEqual(ticks["value"], 3)
+
     def test_fresh_heartbeat_prevents_stale_run_recovery(self):
         playlist_id = self.db.conn.execute(
             "SELECT id FROM yandex_playlists WHERE playlist_uuid='lk.test'"

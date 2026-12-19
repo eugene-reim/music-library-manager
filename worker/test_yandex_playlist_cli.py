@@ -82,6 +82,7 @@ class PlaylistCliTests(unittest.TestCase):
         self.assertNotIn("access-token-secret", stdout + stderr)
         self.assertNotIn("refresh-token-secret", stdout + stderr)
         self.assertNotIn("client-secret", stdout + stderr)
+        self.assertEqual(transport.requests[1][2]["client_secret"], "client-secret")
         token = load_token_file(self.token_path)
         self.assertEqual(token.access_token, "access-token-secret")
         self.assertEqual(token.refresh_token, "refresh-token-secret")

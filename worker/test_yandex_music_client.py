@@ -441,22 +441,24 @@ class YandexMusicClientTests(unittest.TestCase):
             b"<download-info><host>music.yandex.net</host><path>/get/path/file.mp3</path>"
             b"<ts>12345</ts><s>signed</s></download-info>"
         )
-        xml_transport = FakeTransport([
-            json_response(option),
-            HttpResponse(403, {}, b"forbidden"),
-        ])
-        with self.assertRaises(YandexUnavailableError):
-            self.client(xml_transport).download_track("101:201")
-        self.assertEqual(len(xml_transport.requests), 2)
-
-        mp3_transport = FakeTransport([
-            json_response(option),
-            HttpResponse(200, {"Content-Type": "application/xml"}, xml),
-            HttpResponse(403, {}, b"forbidden"),
-        ])
-        with self.assertRaises(YandexUnavailableError):
-            self.client(mp3_transport).download_track("101:201")
-        self.assertEqual(len(mp3_transport.requests), 3)
+        for status in (401, 403):
+            with self.subTest(target="xml", status=status):
+                xml_transport = FakeTransport([
+                    json_response(option),
+                    HttpResponse(status, {}, b"forbidden"),
+                ])
+                with self.assertRaises(YandexUnavailableError):
+                    self.client(xml_transport).download_track("101:201")
+                self.assertEqual(len(xml_transport.requests), 2)
+            with self.subTest(target="mp3", status=status):
+                mp3_transport = FakeTransport([
+                    json_response(option),
+                    HttpResponse(200, {"Content-Type": "application/xml"}, xml),
+                    HttpResponse(status, {}, b"forbidden"),
+                ])
+                with self.assertRaises(YandexUnavailableError):
+                    self.client(mp3_transport).download_track("101:201")
+                self.assertEqual(len(mp3_transport.requests), 3)
 
     def test_safe_redirect_handler_refuses_cross_host_and_http_redirects(self):
         handler = _SafeRedirectHandler()

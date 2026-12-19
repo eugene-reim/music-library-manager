@@ -557,7 +557,7 @@ def _write_inbox_file(
             suffix = "" if index == 1 else f"-{index}"
             candidate = inbox_dir / f"{base}{suffix}{extension}"
             if os.path.lexists(candidate):
-                if candidate.is_file():
+                if candidate.is_file() and not candidate.is_symlink():
                     try:
                         if candidate.read_bytes() == payload.data:
                             return candidate.relative_to(inbox_dir).as_posix()
@@ -570,7 +570,11 @@ def _write_inbox_file(
                 return candidate.relative_to(inbox_dir).as_posix()
             except FileExistsError:
                 try:
-                    if candidate.is_file() and candidate.read_bytes() == payload.data:
+                    if (
+                        candidate.is_file()
+                        and not candidate.is_symlink()
+                        and candidate.read_bytes() == payload.data
+                    ):
                         return candidate.relative_to(inbox_dir).as_posix()
                 except OSError:
                     pass
@@ -587,6 +591,12 @@ def _write_inbox_file(
                 except FileExistsError:
                     index += 1
                     continue
+                except Exception:
+                    try:
+                        os.unlink(candidate)
+                    except OSError:
+                        pass
+                    raise
     finally:
         try:
             os.unlink(temp_name)
@@ -776,8 +786,9 @@ def _recover_stale_runs(
                     """UPDATE yandex_playlist_runs
                        SET status='failed', finished_at=?, error_code='stale_run',
                            error_summary=?
-                       WHERE id=? AND status='running'""",
-                    (stamp, "previous run did not finish", row["id"]),
+                       WHERE id=? AND status='running'
+                         AND COALESCE(heartbeat_at, started_at)=?""",
+                    (stamp, "previous run did not finish", row["id"], activity),
                 )
 
 
@@ -801,8 +812,10 @@ def poll_playlist(
     force: bool = False,
     max_attempts: int = 3,
     stale_run_seconds: float = 3600,
+    time_fn: Optional[Callable[[], str]] = None,
 ) -> Dict[str, Any]:
-    stamp = now or now_iso()
+    time_fn = time_fn or now_iso
+    stamp = now or time_fn()
     row = db.conn.execute(
         "SELECT * FROM yandex_playlists WHERE playlist_uuid=?",
         (str(playlist_uuid),),
@@ -913,7 +926,7 @@ def poll_playlist(
             }
 
         stats = apply_snapshot(db, playlist_id, run_id, snapshot, stamp)
-        _touch_run(db, run_id, stamp)
+        _touch_run(db, run_id, time_fn())
         try:
             acquisition_counts = process_acquisitions(
                 db,
@@ -922,7 +935,7 @@ def poll_playlist(
                 inbox_dir,
                 stamp=stamp,
                 max_attempts=max_attempts,
-                on_progress=lambda: _touch_run(db, run_id, stamp),
+                on_progress=lambda: _touch_run(db, run_id, time_fn()),
             )
         except YandexAuthError:
             _finish_run(

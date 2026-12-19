@@ -777,4 +777,3 @@ class DownloadPayload:
     extension: str
     quality_label: str
     source_url: str
-

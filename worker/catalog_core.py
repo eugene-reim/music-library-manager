@@ -499,7 +499,6 @@ class CatalogDB:
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
-        self.conn.execute("INSERT OR IGNORE INTO schema_meta(key, value) VALUES('schema_version', ?)", ("1",))
         self.migrate()
         self.conn.commit()
 
@@ -509,14 +508,22 @@ class CatalogDB:
 
     def migrate(self):
         version = self._schema_version()
-        if version < 2:
+        if version == 0:
             self.conn.executescript(YANDEX_PLAYLIST_SCHEMA)
+            self.conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            return SCHEMA_VERSION
+        if version < SCHEMA_VERSION:
+            if version < 2:
+                self.conn.executescript(YANDEX_PLAYLIST_SCHEMA)
             self.conn.execute(
                 "INSERT INTO schema_meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                ("2",),
+                (str(SCHEMA_VERSION),),
             )
-            version = 2
+            return SCHEMA_VERSION
         return version
 
     def close(self):
