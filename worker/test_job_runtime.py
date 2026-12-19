@@ -8,6 +8,7 @@ from email.utils import format_datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import job_runtime
 from catalog_core import CatalogDB
 from job_runtime import (
     DEFAULT_POLICIES,
@@ -1228,6 +1229,156 @@ class JobRuntimeDatabaseTests(unittest.TestCase):
         self.db.conn.commit()
         time.sleep(0.2)
         self.assertEqual(read_row()["heartbeat_at"], STAMP)
+
+    def test_record_move_intent_fences_ownership_and_records_safe_event(self):
+        job_id = self._enqueue(path="inbox/intent.flac", size=1, mtime_ns=2)
+        with self.assertRaises(RuntimeError):
+            job_runtime.record_move_intent(
+                self.db,
+                job_id,
+                "worker-a",
+                {"step": "moving", "destination": "library/a.flac"},
+                now=STAMP,
+            )
+        self.assertIsNone(self._job(job_id)["result_json"])
+        self.assertEqual([event["event"] for event in self._events(job_id)], ["created"])
+        with self.assertRaises(ValueError):
+            job_runtime.record_move_intent(
+                self.db,
+                "job_missing",
+                "worker-a",
+                {"step": "moving", "destination": "library/a.flac"},
+                now=STAMP,
+            )
+        claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        with self.assertRaises(RuntimeError):
+            job_runtime.record_move_intent(
+                self.db,
+                job_id,
+                "worker-b",
+                {"step": "moving", "destination": "library/a.flac"},
+                now=STAMP,
+            )
+        self.assertIsNone(self._job(job_id)["result_json"])
+        events_before = self._events(job_id)
+        intent = {
+            "step": "moving",
+            "source": "inbox/intent.flac",
+            "destination": "library/a.flac",
+            "kind": "library",
+            "token": "secret-token",
+            "payload": {"inbox_path": "inbox/intent.flac"},
+            "unsafe": "/home/user/inbox/intent.flac",
+        }
+        returned = job_runtime.record_move_intent(
+            self.db, job_id, "worker-a", intent, now=_after(5)
+        )
+        self.assertIsNone(returned)
+        job = self._job(job_id)
+        self.assertEqual(job["updated_at"], _after(5))
+        stored = json.loads(job["result_json"])
+        self.assertEqual(stored["step"], "moving")
+        self.assertEqual(stored["source"], "inbox/intent.flac")
+        self.assertEqual(stored["destination"], "library/a.flac")
+        self.assertNotIn("token", stored)
+        self.assertNotIn("payload", stored)
+        self.assertNotIn("unsafe", stored)
+        events = self._events(job_id)
+        self.assertEqual(len(events), len(events_before) + 1)
+        self.assertEqual(events[-1]["event"], "move_intent")
+        self.assertEqual(
+            (events[-1]["from_status"], events[-1]["to_status"]), ("running", "running")
+        )
+        self.assertEqual(json.loads(events[-1]["details_json"]), stored)
+        self.assertNotIn("/home/user", events[-1]["details_json"])
+
+    def test_requeue_job_immediately_clears_result_and_queues_without_delay(self):
+        job_id = self._enqueue(path="inbox/requeue.flac", size=3, mtime_ns=4)
+        claimed = claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        self.assertEqual(claimed["id"], job_id)
+        job_runtime.record_move_intent(
+            self.db,
+            job_id,
+            "worker-a",
+            {
+                "step": "moving",
+                "source": "inbox/requeue.flac",
+                "destination": "library/requeue.flac",
+                "kind": "library",
+            },
+            now=STAMP,
+        )
+        rejected = job_runtime.requeue_job_immediately(
+            self.db,
+            job_id,
+            "worker-b",
+            "move_rolled_back",
+            "Rolled back.",
+            now=_after(5),
+        )
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(rejected["current_status"], "running")
+        self.assertIsNotNone(self._job(job_id)["result_json"])
+
+        result = job_runtime.requeue_job_immediately(
+            self.db,
+            job_id,
+            "worker-a",
+            "move_rolled_back",
+            "Ingest move /home/user/secret was rolled back.",
+            now=_after(5),
+        )
+        self.assertEqual(result["status"], "queued")
+        self.assertEqual(result["job_id"], job_id)
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "queued")
+        self.assertIsNone(job["result_json"])
+        self.assertIsNone(job["next_run_at"])
+        self.assertIsNone(job["lease_until"])
+        self.assertIsNone(job["worker_id"])
+        self.assertIsNone(job["finished_at"])
+        self.assertEqual(job["error_code"], "move_rolled_back")
+        self.assertNotIn("/home/user", job["error_summary"])
+        self.assertEqual(job["attempt_count"], 1)
+        attempts = self._attempts(job_id)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["status"], "failed_retryable")
+        self.assertEqual(attempts[0]["error_code"], "move_rolled_back")
+        self.assertEqual(attempts[0]["finished_at"], _after(5))
+        self.assertIsNone(attempts[0]["lease_until"])
+        events = self._events(job_id)
+        self.assertEqual(events[-1]["event"], "requeued")
+        self.assertEqual(
+            (events[-1]["from_status"], events[-1]["to_status"]), ("running", "queued")
+        )
+        audit = self._audits(job_id)[-1]
+        self.assertEqual(audit["outcome"], "requeued")
+        self.assertNotIn("/home/user", audit["safe_details_json"])
+
+        repeated = job_runtime.requeue_job_immediately(
+            self.db, job_id, "worker-a", "move_rolled_back", "Again.", now=_after(6)
+        )
+        self.assertEqual(repeated["status"], "rejected")
+        self.assertEqual(repeated["current_status"], "queued")
+        missing = job_runtime.requeue_job_immediately(
+            self.db, "job_missing", "worker-a", "move_rolled_back", "Missing.", now=_after(6)
+        )
+        self.assertEqual(missing["status"], "rejected")
+        self.assertIsNone(missing["current_status"])
+        reclaimed = claim_next_job(self.db, "worker-b", lease_seconds=60, now=_after(5))
+        self.assertEqual(reclaimed["id"], job_id)
+        self.assertEqual(self._job(job_id)["attempt_count"], 2)
+        self.assertEqual(self._attempts(job_id)[-1]["attempt_number"], 2)
+
+    def test_startup_recovery_schedules_immediate_retry_due(self):
+        job_id = self._enqueue(path="inbox/recover-now.flac", size=1, mtime_ns=1)
+        claim_next_job(self.db, "worker-a", lease_seconds=600, now=STAMP)
+        recovered = recover_expired_jobs(self.db, now=_after(10), startup=True)
+        self.assertEqual([item["job_id"] for item in recovered], [job_id])
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_retryable")
+        self.assertLessEqual(job["next_run_at"], _after(10))
+        self.assertEqual(self._attempts(job_id)[-1]["status"], "interrupted")
 
 
 if __name__ == "__main__":

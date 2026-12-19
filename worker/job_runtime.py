@@ -636,7 +636,11 @@ def enqueue_ingest_job(
                 db.conn.rollback()
                 return None
             payload = _safe_json(row["payload_json"], {})
-            if payload.get("inbox_path") == logical:
+            try:
+                payload_inbox = _logical_inbox_path(payload.get("inbox_path"))
+            except ValueError:
+                payload_inbox = None
+            if payload_inbox == logical:
                 db.conn.rollback()
                 return None
         job_id = insert_ingest_job(
@@ -993,6 +997,142 @@ def fail_job(
     return response
 
 
+def record_move_intent(
+    db,
+    job_id: str,
+    worker_id: str,
+    intent: dict,
+    *,
+    now: str | None = None,
+) -> None:
+    """Persist a durable move intent for a running job owned by worker_id."""
+    stamp = now or now_iso()
+    safe_intent = _safe_details(intent)
+    if not safe_intent or not safe_intent.get("step"):
+        raise ValueError("move intent must include a step")
+    _begin_immediate(db)
+    try:
+        row = db.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"job not found: {job_id}")
+        if row["status"] != "running" or row["worker_id"] != worker_id:
+            raise RuntimeError("job is not running and owned by this worker")
+        cursor = db.conn.execute(
+            "UPDATE jobs SET result_json=?, updated_at=? "
+            "WHERE id=? AND status='running' AND worker_id=?",
+            (
+                json.dumps(safe_intent, ensure_ascii=False),
+                stamp,
+                job_id,
+                worker_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("job is not running and owned by this worker")
+        _insert_event(
+            db, job_id, "move_intent", "running", "running", safe_intent, stamp
+        )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+
+
+def requeue_job_immediately(
+    db,
+    job_id: str,
+    worker_id: str,
+    error_code: str,
+    error_summary: str,
+    *,
+    now: str | None = None,
+) -> dict:
+    """Return a job to queued without a retry delay, clearing any move intent."""
+    stamp = now or now_iso()
+    code = _safe_error_code(error_code)
+    summary = _safe_summary(error_summary)
+    _begin_immediate(db)
+    try:
+        row = db.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            db.conn.rollback()
+            return {
+                "job_id": job_id,
+                "status": "rejected",
+                "current_status": None,
+                "error_code": code,
+                "error_summary": summary,
+            }
+        job = dict(row)
+        if job["status"] not in ("running", "failed_retryable") or job.get(
+            "worker_id"
+        ) != worker_id:
+            db.conn.rollback()
+            return {
+                "job_id": job_id,
+                "status": "rejected",
+                "current_status": job["status"],
+                "error_code": code,
+                "error_summary": summary,
+            }
+        from_status = job["status"]
+        cursor = db.conn.execute(
+            "UPDATE jobs SET status='queued', result_json=NULL, next_run_at=NULL, "
+            "lease_until=NULL, worker_id=NULL, finished_at=NULL, error_code=?, "
+            "error_summary=?, updated_at=? "
+            "WHERE id=? AND status=? AND worker_id=?",
+            (code, summary, stamp, job_id, from_status, worker_id),
+        )
+        if cursor.rowcount != 1:
+            current = db.conn.execute(
+                "SELECT status FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            db.conn.rollback()
+            return {
+                "job_id": job_id,
+                "status": "rejected",
+                "current_status": current["status"] if current is not None else None,
+                "error_code": code,
+                "error_summary": summary,
+            }
+        db.conn.execute(
+            "UPDATE job_attempts SET status='failed_retryable', error_code=?, "
+            "error_summary=?, finished_at=?, lease_until=NULL "
+            "WHERE job_id=? AND status='running'",
+            (code, summary, stamp, job_id),
+        )
+        _insert_event(
+            db,
+            job_id,
+            "requeued",
+            from_status,
+            "queued",
+            {"error_code": code, "error_summary": summary},
+            stamp,
+        )
+        _insert_audit(
+            db,
+            occurred_at=stamp,
+            worker_id=worker_id,
+            action=f"{job['type']}.requeued",
+            entity_type=job.get("entity_type") or job["type"],
+            entity_id=job.get("entity_id"),
+            job_id=job_id,
+            outcome="requeued",
+            details={"error_code": code, "error_summary": summary},
+        )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "error_code": code,
+        "error_summary": summary,
+    }
+
+
 def recover_expired_jobs(
     db, *, now: str | None = None, startup: bool = False
 ) -> list[dict]:
@@ -1027,8 +1167,11 @@ def recover_expired_jobs(
                 (code, summary, current, job["id"]),
             )
             if will_retry:
-                delay = calculate_retry_delay(attempt_count, policy)
-                next_run_at = _add_seconds(current, delay)
+                if startup:
+                    next_run_at = current
+                else:
+                    delay = calculate_retry_delay(attempt_count, policy)
+                    next_run_at = _add_seconds(current, delay)
                 db.conn.execute(
                     "UPDATE jobs SET status='failed_retryable', error_code=?, error_summary=?, "
                     "next_run_at=?, finished_at=NULL, lease_until=NULL, updated_at=? "
