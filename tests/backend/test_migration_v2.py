@@ -174,7 +174,7 @@ def test_upgrade_head_creates_v2_domain_schema_on_fresh_database(tmp_path):
     assert expected_domain.issubset(tables)
     connection = sqlite3.connect(database_path)
     try:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0003_duplicate_checks"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0004_review_workflow"
         index_sql = {
             row[0]: row[1] or ""
             for row in connection.execute(
