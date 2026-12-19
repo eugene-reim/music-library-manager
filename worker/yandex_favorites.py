@@ -438,10 +438,11 @@ def refresh_favorites(
     trigger_type: str = "manual",
     now: Optional[str] = None,
     stale_seconds: Optional[int] = None,
+    clock: Optional[Callable[[], float]] = None,
 ) -> Dict[str, Any]:
     connection_id = _validate_connection_id(connection_id)
     trigger_type = _validate_trigger_type(trigger_type)
-    started_stamp = now or now_iso()
+    started_stamp = _timestamp(now, clock)
     recover_stale_favorites_runs(
         db,
         now=started_stamp,
@@ -480,11 +481,11 @@ def refresh_favorites(
     try:
         tracks = client.fetch_favorite_tracks()
     except Exception as error:
-        failed_stamp = now or now_iso()
+        failed_stamp = _timestamp(now, clock)
         code = _error_code(error)
         _mark_run_failed(db, run_id, code, failed_stamp)
         raise _safe_fetch_error(error, code) from None
-    current_stamp = now or now_iso()
+    current_stamp = _timestamp(now, clock)
     if not refresh_run_heartbeat(db, run_id, now=current_stamp):
         raise FavoritesRunLost("favorites run is no longer running")
 
@@ -648,6 +649,14 @@ def _iso_from_epoch(epoch: float) -> str:
     return datetime.fromtimestamp(float(epoch), tz=timezone.utc).isoformat(timespec="seconds")
 
 
+def _timestamp(now: Optional[str], clock: Optional[Callable[[], float]]) -> str:
+    if now:
+        return now
+    if clock is not None:
+        return _iso_from_epoch(clock())
+    return now_iso()
+
+
 def _resolve_loop_interval(value: Optional[int]) -> int:
     if value is None:
         return _interval_seconds_from_env()
@@ -742,9 +751,9 @@ def run_favorites_loop(
                     client,
                     connection_id=connection_id,
                     trigger_type="scheduled",
-                    now=_iso_from_epoch(now_epoch),
+                    clock=clock,
                 )
-            except (FavoritesSyncError, YandexMusicError, ValueError, sqlite3.Error) as error:
+            except Exception as error:
                 _log_safe_error(error)
             wait_seconds = float(interval)
         else:
@@ -841,7 +850,7 @@ def main(
                         connection_id=connection_id,
                         trigger_type="manual",
                     )
-                except (FavoritesSyncError, YandexMusicError) as error:
+                except Exception as error:
                     print(_format_safe_error(error), file=sys.stderr)
                     return 1
                 print(json.dumps(report, ensure_ascii=False))
@@ -869,6 +878,9 @@ def main(
     except (sqlite3.Error, OSError, LookupError) as error:
         print(_format_safe_error(error), file=sys.stderr)
         return 2
+    except Exception as error:
+        print(_format_safe_error(error), file=sys.stderr)
+        return 1 if args.command == "refresh" else 2
 
 
 if __name__ == "__main__":

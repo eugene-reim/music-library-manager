@@ -58,10 +58,16 @@ class FakeFavoritesClient:
 
 
 class FlakyFavoritesClient(FakeFavoritesClient):
+    def __init__(self, tracks=None, first_error=None):
+        super().__init__(tracks)
+        self.first_error = first_error or YandexUnavailableError(
+            "secret-token-value raw-body"
+        )
+
     def fetch_favorite_tracks(self):
         self.calls += 1
         if self.calls == 1:
-            raise YandexUnavailableError("secret-token-value raw-body")
+            raise self.first_error
         return list(self.tracks)
 
 
@@ -937,6 +943,80 @@ class FavoritesEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_favorites_loop(self.db, FakeFavoritesClient([]), interval_seconds=0)
 
+    def test_run_favorites_loop_survives_generic_fetch_errors(self):
+        for error in (
+            RuntimeError("secret-token-value raw-body"),
+            OSError("secret-token-value raw-body"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.db.conn.execute("DELETE FROM sync_run")
+                self.db.conn.commit()
+                state = {"now": EPOCH1}
+                sleeps = []
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+
+                def fake_sleep(seconds):
+                    sleeps.append(seconds)
+                    state["now"] += seconds
+
+                client = FlakyFavoritesClient(
+                    [make_track("101:201", title="After Generic Failure")],
+                    first_error=error,
+                )
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = run_favorites_loop(
+                        self.db,
+                        client,
+                        interval_seconds=3600,
+                        sleep=fake_sleep,
+                        clock=lambda: state["now"],
+                        should_stop=lambda: len(sleeps) >= 2,
+                    )
+
+                self.assertEqual(code, 0)
+                self.assertEqual(client.calls, 2)
+                runs = self.rows("SELECT * FROM sync_run ORDER BY started_at, id")
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(runs[0]["status"], "failed")
+                self.assertEqual(runs[0]["error_code"], "fetch_failed")
+                self.assertEqual(runs[1]["status"], "succeeded")
+                output = stdout.getvalue() + stderr.getvalue()
+                self.assertNotIn("secret-token-value", output)
+                self.assertNotIn("raw-body", output)
+                self.assertNotIn("Traceback", output)
+                self.assertIn("error", stderr.getvalue().lower())
+
+    def test_run_favorites_loop_uses_completion_clock_for_heartbeat(self):
+        state = {"now": EPOCH1}
+        sleeps = []
+
+        def on_fetch(calls):
+            state["now"] += 30
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            state["now"] += seconds
+
+        client = FakeFavoritesClient(
+            [make_track("101:201", title="Slow Fetch")],
+            on_fetch=on_fetch,
+        )
+        code = run_favorites_loop(
+            self.db,
+            client,
+            interval_seconds=3600,
+            sleep=fake_sleep,
+            clock=lambda: state["now"],
+            should_stop=lambda: len(sleeps) >= 1,
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(client.calls, 1)
+        run = self.rows("SELECT * FROM sync_run ORDER BY rowid DESC LIMIT 1")[0]
+        self.assertEqual(run["started_at"], NOW1)
+        self.assertEqual(run["heartbeat_at"], "2026-01-01T00:00:30+00:00")
+        self.assertEqual(run["finished_at"], "2026-01-01T00:00:30+00:00")
 
     def test_cli_refresh_prints_safe_json_and_ignores_interval(self):
         db_path = self.root / "cli.sqlite3"
@@ -1015,6 +1095,78 @@ class FavoritesEngineTests(unittest.TestCase):
         self.assertEqual(run["error_code"], "auth_error")
         self.assertNotIn("secret-token-value", run["error_summary"])
         self.assertNotIn("raw-body", run["error_summary"])
+
+    def test_cli_refresh_generic_fetch_failure_is_safe_and_returns_one(self):
+        token = Token(access_token="secret-token-value")
+        for index, error in enumerate((
+            RuntimeError("secret-token-value raw-body"),
+            OSError("secret-token-value raw-body"),
+        )):
+            with self.subTest(error=type(error).__name__):
+                db_path = self.root / f"cli-generic-{index}.sqlite3"
+                client = FakeFavoritesClient(error=error)
+                with patch("yandex_favorites.load_token", return_value=token):
+                    code, stdout, stderr = self.run_cli(
+                        [
+                            "refresh",
+                            "--connection-id", f"generic-{index}",
+                            "--database-file", str(db_path),
+                        ],
+                        client_factory=lambda received, value=client: value,
+                    )
+
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn("error", stderr.lower())
+                self.assertNotIn("secret-token-value", stderr)
+                self.assertNotIn("raw-body", stderr)
+                self.assertNotIn("Traceback", stderr)
+                db = CatalogDB(db_path)
+                try:
+                    run = db.conn.execute(
+                        "SELECT status, error_code FROM sync_run "
+                        "WHERE connection_id=?",
+                        (f"generic-{index}",),
+                    ).fetchone()
+                finally:
+                    db.close()
+                self.assertEqual(run["status"], "failed")
+                self.assertEqual(run["error_code"], "fetch_failed")
+
+    def test_cli_refresh_finalization_exception_is_safe_and_returns_one(self):
+        db_path = self.root / "cli-finalize.sqlite3"
+        token = Token(access_token="secret-token-value")
+        client = FakeFavoritesClient([make_track("101:201", title="Finalize")])
+        with patch("yandex_favorites.load_token", return_value=token), patch(
+            "yandex_favorites._insert_favorite_item",
+            side_effect=RuntimeError("secret-token-value raw-body"),
+        ):
+            code, stdout, stderr = self.run_cli(
+                [
+                    "refresh",
+                    "--connection-id", "cli-finalize",
+                    "--database-file", str(db_path),
+                ],
+                client_factory=lambda received: client,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("error", stderr.lower())
+        self.assertNotIn("secret-token-value", stderr)
+        self.assertNotIn("raw-body", stderr)
+        self.assertNotIn("Traceback", stderr)
+        db = CatalogDB(db_path)
+        try:
+            run = db.conn.execute(
+                "SELECT status, error_code, error_summary FROM sync_run "
+                "WHERE connection_id='cli-finalize'"
+            ).fetchone()
+        finally:
+            db.close()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["error_code"], "snapshot_write_failed")
+        self.assertEqual(run["error_summary"], "Favorites snapshot could not be stored.")
 
     def test_cli_token_load_failure_does_not_print_secret(self):
         with patch(
