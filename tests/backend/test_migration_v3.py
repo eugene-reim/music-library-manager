@@ -73,7 +73,7 @@ def test_upgrade_head_creates_duplicate_checks_table_on_fresh_database(tmp_path)
     }.issubset(column_names(database_path, "duplicate_checks"))
     connection = sqlite3.connect(database_path)
     try:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_worker_runtime"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
     finally:
         connection.close()
 
@@ -109,7 +109,7 @@ def test_worker_catalog_upgrades_with_duplicate_checks_and_keeps_data(tmp_path):
     connection = sqlite3.connect(database_path)
     try:
         assert connection.execute("SELECT COUNT(*) FROM files WHERE sha256='sha-worker'").fetchone()[0] == 1
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_worker_runtime"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
     finally:
         connection.close()
 
