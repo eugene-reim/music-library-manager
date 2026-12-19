@@ -428,6 +428,7 @@ CREATE TABLE IF NOT EXISTS yandex_playlist_items (
     album TEXT,
     duration_ms INTEGER,
     album_id TEXT,
+    isrc TEXT,
     available INTEGER NOT NULL DEFAULT 1,
     present INTEGER NOT NULL DEFAULT 1,
     first_seen_at TEXT NOT NULL,

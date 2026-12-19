@@ -222,6 +222,7 @@ def _before_metadata(row: sqlite3.Row) -> Dict[str, Any]:
         "duration_ms": row["duration_ms"],
         "available": bool(row["available"]),
         "album_id": row["album_id"],
+        "isrc": row["isrc"] if "isrc" in row.keys() else None,
     }
 
 
@@ -245,7 +246,7 @@ def apply_snapshot(
     with db.conn:
         old_rows = db.conn.execute(
             """SELECT track_id, position, metadata_hash, title, artists_json, album,
-                      duration_ms, album_id, available
+                      duration_ms, album_id, isrc, available
                FROM yandex_playlist_items
                WHERE playlist_id=? AND present=1
                ORDER BY position, track_id""",
@@ -268,9 +269,9 @@ def apply_snapshot(
                 db.conn.execute(
                     """INSERT INTO yandex_playlist_items(
                            playlist_id, track_id, position, title, artists_json, album, duration_ms,
-                           album_id, available, present, first_seen_at, last_seen_at, removed_at,
+                           album_id, isrc, available, present, first_seen_at, last_seen_at, removed_at,
                            metadata_hash
-                       ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?)
+                       ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?)
                        ON CONFLICT(playlist_id, track_id) DO UPDATE SET
                            position=excluded.position,
                            title=excluded.title,
@@ -278,6 +279,7 @@ def apply_snapshot(
                            album=excluded.album,
                            duration_ms=excluded.duration_ms,
                            album_id=excluded.album_id,
+                           isrc=excluded.isrc,
                            available=excluded.available,
                            present=1,
                            last_seen_at=excluded.last_seen_at,
@@ -292,6 +294,7 @@ def apply_snapshot(
                         metadata["album"],
                         metadata["duration_ms"],
                         metadata["album_id"],
+                        metadata["isrc"],
                         1 if metadata["available"] else 0,
                         first_seen,
                         stamp,
@@ -327,7 +330,7 @@ def apply_snapshot(
             db.conn.execute(
                 """UPDATE yandex_playlist_items
                    SET position=?, title=?, artists_json=?, album=?, duration_ms=?, album_id=?,
-                       available=?, present=1, last_seen_at=?, removed_at=NULL, metadata_hash=?
+                       isrc=?, available=?, present=1, last_seen_at=?, removed_at=NULL, metadata_hash=?
                    WHERE playlist_id=? AND track_id=?""",
                 (
                     position,
@@ -336,6 +339,7 @@ def apply_snapshot(
                     metadata["album"],
                     metadata["duration_ms"],
                     metadata["album_id"],
+                    metadata["isrc"],
                     1 if metadata["available"] else 0,
                     stamp,
                     metadata_hash,
@@ -372,9 +376,9 @@ def apply_snapshot(
             old_position = int(old["position"])
             db.conn.execute(
                 """UPDATE yandex_playlist_items
-                   SET present=0, removed_at=?, last_seen_at=?
+                   SET present=0, removed_at=?
                    WHERE playlist_id=? AND track_id=?""",
-                (stamp, stamp, playlist_id, track_id),
+                (stamp, playlist_id, track_id),
             )
             db.conn.execute(
                 """INSERT INTO yandex_playlist_changes(
@@ -430,7 +434,7 @@ def _catalog_match(db: Any, metadata: Dict[str, Any]) -> str:
     duration_ms = metadata.get("duration_ms")
 
     rows = db.conn.execute(
-        """SELECT f.id, f.recording_id, r.title, r.duration
+        """SELECT f.id, f.recording_id, f.duration AS file_duration, r.title
            FROM files f JOIN recordings r ON r.id=f.recording_id
            WHERE f.status='active'
            ORDER BY f.id"""
@@ -448,7 +452,7 @@ def _catalog_match(db: Any, metadata: Dict[str, Any]) -> str:
         if key:
             artists_by_recording.setdefault(row["recording_id"], set()).add(key)
 
-    matches = set()
+    candidates = []
     for row in rows:
         local_title = row["title"] or ""
         local_version = classify_version(local_title)
@@ -461,20 +465,21 @@ def _catalog_match(db: Any, metadata: Dict[str, Any]) -> str:
             continue
         if artists_by_recording.get(row["recording_id"], set()) != target_artists:
             continue
-        if duration_ms is not None and row["duration"] is not None:
-            try:
-                delta_ms = abs(float(row["duration"]) * 1000.0 - float(duration_ms))
-            except (TypeError, ValueError):
-                continue
-            if delta_ms > 2000.0:
-                continue
-        matches.add(row["id"])
+        candidates.append(row)
 
-    if len(matches) == 1:
-        return "exists"
-    if len(matches) > 1:
+    if not candidates:
+        return "missing"
+    if len(candidates) > 1:
         return "review"
-    return "missing"
+    candidate = candidates[0]
+    file_duration = candidate["file_duration"]
+    if duration_ms is None or file_duration is None:
+        return "review"
+    try:
+        delta_ms = abs(float(file_duration) * 1000.0 - float(duration_ms))
+    except (TypeError, ValueError):
+        return "review"
+    return "exists" if delta_ms <= 2000.0 else "missing"
 
 
 def _sanitize_component(value: Any, fallback: str) -> str:
@@ -501,34 +506,40 @@ def _write_inbox_file(
     numeric_id = _sanitize_component(str(track_id).split(":", 1)[0], "track")
     base = f"{artist} - {title} [ym{numeric_id}]"[:180].rstrip(" .") or f"ym{numeric_id}"
 
-    index = 1
-    while True:
-        suffix = "" if index == 1 else f"-{index}"
-        candidate = inbox_dir / f"{base}{suffix}{extension}"
-        if candidate.exists():
-            try:
-                if candidate.read_bytes() == payload.data:
-                    return candidate.relative_to(inbox_dir).as_posix()
-            except OSError:
-                pass
-            index += 1
-            continue
-        break
-
     fd, temp_name = tempfile.mkstemp(prefix=".yandex-", suffix=".part", dir=inbox_dir)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload.data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_name, candidate)
+        os.chmod(temp_name, 0o644)
+        index = 1
+        while True:
+            suffix = "" if index == 1 else f"-{index}"
+            candidate = inbox_dir / f"{base}{suffix}{extension}"
+            if candidate.exists():
+                try:
+                    if candidate.read_bytes() == payload.data:
+                        return candidate.relative_to(inbox_dir).as_posix()
+                except OSError:
+                    pass
+                index += 1
+                continue
+            try:
+                os.link(temp_name, candidate)
+                return candidate.relative_to(inbox_dir).as_posix()
+            except FileExistsError:
+                continue
+            except OSError:
+                os.replace(temp_name, candidate)
+                return candidate.relative_to(inbox_dir).as_posix()
     except Exception:
+        raise
+    finally:
         try:
             os.unlink(temp_name)
         except OSError:
             pass
-        raise
-    return candidate.relative_to(inbox_dir).as_posix()
 
 
 def process_acquisitions(
@@ -570,6 +581,17 @@ def process_acquisitions(
             "album_id": row["album_id"],
             "available": bool(row["available"]),
         }
+        if not metadata["available"]:
+            with db.conn:
+                db.conn.execute(
+                    """UPDATE yandex_playlist_acquisitions
+                       SET status='restricted', last_error_code='unavailable',
+                           last_error_summary=?, updated_at=?
+                       WHERE id=? AND status='pending'""",
+                    ("track is not available for download", stamp, row["id"]),
+                )
+            counts["restricted"] += 1
+            continue
         match = _catalog_match(db, metadata)
         if match == "exists":
             with db.conn:
@@ -585,23 +607,12 @@ def process_acquisitions(
             with db.conn:
                 db.conn.execute(
                     """UPDATE yandex_playlist_acquisitions
-                       SET status='review', last_error_code='ambiguous_local_match',
+                       SET status='review', last_error_code='local_catalog_match_review',
                            last_error_summary=?, updated_at=?
                        WHERE id=? AND status='pending'""",
-                    ("multiple matching local files require review", stamp, row["id"]),
+                    ("local catalog match requires manual review", stamp, row["id"]),
                 )
             counts["review"] += 1
-            continue
-        if not metadata["available"]:
-            with db.conn:
-                db.conn.execute(
-                    """UPDATE yandex_playlist_acquisitions
-                       SET status='restricted', last_error_code='unavailable',
-                           last_error_summary=?, updated_at=?
-                       WHERE id=? AND status='pending'""",
-                    ("track is not available for download", stamp, row["id"]),
-                )
-            counts["restricted"] += 1
             continue
 
         attempts = int(row["attempts"] or 0) + 1
@@ -625,19 +636,29 @@ def process_acquisitions(
                 )
             counts["restricted"] += 1
             continue
-        except (YandexRateLimitError, YandexUnavailableError) as error:
-            new_status = "failed" if attempts >= max_attempts else "pending"
-            code = "rate_limited" if isinstance(error, YandexRateLimitError) else "transient_failure"
-            summary = "Yandex Music temporarily unavailable"
+        except YandexRateLimitError:
             with db.conn:
                 db.conn.execute(
                     """UPDATE yandex_playlist_acquisitions
-                       SET status=?, attempts=?, last_error_code=?, last_error_summary=?, updated_at=?
+                       SET status='pending', attempts=?, last_error_code='rate_limited',
+                           last_error_summary=?, updated_at=?
                        WHERE id=?""",
-                    (new_status, attempts, code, summary, stamp, row["id"]),
+                    (int(row["attempts"] or 0), "Yandex Music rate limit exceeded", stamp, row["id"]),
+                )
+            counts["pending"] += 1
+            break
+        except YandexUnavailableError:
+            new_status = "failed" if attempts >= max_attempts else "pending"
+            with db.conn:
+                db.conn.execute(
+                    """UPDATE yandex_playlist_acquisitions
+                       SET status=?, attempts=?, last_error_code='transient_failure',
+                           last_error_summary=?, updated_at=?
+                       WHERE id=?""",
+                    (new_status, attempts, "Yandex Music temporarily unavailable", stamp, row["id"]),
                 )
             counts[new_status] += 1
-            continue
+            break
         except YandexMusicError:
             new_status = "failed" if attempts >= max_attempts else "pending"
             with db.conn:
@@ -674,6 +695,46 @@ def process_acquisitions(
     return counts
 
 
+def _recover_stale_runs(
+    db: Any,
+    playlist_id: int,
+    stamp: str,
+    stale_run_seconds: float,
+) -> None:
+    try:
+        now_epoch = _parse_timestamp_epoch(stamp)
+    except Exception:
+        return
+    if now_epoch is None:
+        return
+    rows = db.conn.execute(
+        """SELECT id, started_at FROM yandex_playlist_runs
+           WHERE playlist_id=? AND status='running'""",
+        (playlist_id,),
+    ).fetchall()
+    for row in rows:
+        started = _parse_timestamp_epoch(row["started_at"])
+        if started is None or now_epoch - started >= float(stale_run_seconds):
+            with db.conn:
+                db.conn.execute(
+                    """UPDATE yandex_playlist_runs
+                       SET status='failed', finished_at=?, error_code='stale_run',
+                           error_summary=?
+                       WHERE id=? AND status='running'""",
+                    (stamp, "previous run did not finish", row["id"]),
+                )
+
+
+def _fail_running_run(db: Any, run_id: int, stamp: str, error_code: str, summary: str) -> None:
+    with db.conn:
+        db.conn.execute(
+            """UPDATE yandex_playlist_runs
+               SET status='failed', finished_at=?, error_code=?, error_summary=?
+               WHERE id=? AND status='running'""",
+            (stamp, error_code, summary, run_id),
+        )
+
+
 def poll_playlist(
     db: Any,
     playlist_uuid: str,
@@ -683,6 +744,7 @@ def poll_playlist(
     now: Optional[str] = None,
     force: bool = False,
     max_attempts: int = 3,
+    stale_run_seconds: float = 3600,
 ) -> Dict[str, Any]:
     stamp = now or now_iso()
     row = db.conn.execute(
@@ -699,160 +761,183 @@ def poll_playlist(
             "playlist_uuid": str(playlist_uuid),
         }
 
+    _recover_stale_runs(db, playlist_id, stamp, stale_run_seconds)
     run_id = _start_run(db, playlist_id, stamp)
     if run_id is None:
         return {"status": "already_running", "playlist_uuid": str(playlist_uuid)}
 
     try:
-        snapshot = client.fetch_playlist(str(playlist_uuid))
-    except YandexAuthError:
-        _finish_run(
-            db, run_id, "failed", stamp,
-            error_code="requires_reauth",
-            error_summary="Yandex authorization required",
-        )
-        _record_playlist_error(
-            db, playlist_id, stamp,
-            status="requires_reauth",
-            error_code="requires_reauth",
-            error_summary="Yandex authorization required",
-        )
-        return {
-            "status": "requires_reauth",
-            "run_id": run_id,
-            "error_code": "requires_reauth",
-            "playlist_uuid": str(playlist_uuid),
-        }
-    except YandexRateLimitError:
-        _finish_run(
-            db, run_id, "failed", stamp,
-            error_code="rate_limited",
-            error_summary="Yandex Music rate limit exceeded",
-        )
-        _record_playlist_error(
-            db, playlist_id, stamp,
-            error_code="rate_limited",
-            error_summary="Yandex Music rate limit exceeded",
-        )
-        return {
-            "status": "failed",
-            "run_id": run_id,
-            "error_code": "rate_limited",
-            "playlist_uuid": str(playlist_uuid),
-        }
-    except YandexUnavailableError:
-        _finish_run(
-            db, run_id, "failed", stamp,
-            error_code="unavailable",
-            error_summary="Yandex Music temporarily unavailable",
-        )
-        _record_playlist_error(
-            db, playlist_id, stamp,
-            error_code="unavailable",
-            error_summary="Yandex Music temporarily unavailable",
-        )
-        return {
-            "status": "failed",
-            "run_id": run_id,
-            "error_code": "unavailable",
-            "playlist_uuid": str(playlist_uuid),
-        }
-    except YandexProtocolError:
-        _finish_run(
-            db, run_id, "failed", stamp,
-            error_code="protocol_error",
-            error_summary="Yandex Music response format error",
-        )
-        _record_playlist_error(
-            db, playlist_id, stamp,
-            error_code="protocol_error",
-            error_summary="Yandex Music response format error",
-        )
-        return {
-            "status": "failed",
-            "run_id": run_id,
-            "error_code": "protocol_error",
-            "playlist_uuid": str(playlist_uuid),
-        }
-    except YandexMusicError:
-        _finish_run(
-            db, run_id, "failed", stamp,
-            error_code="api_error",
-            error_summary="Yandex Music request failed",
-        )
-        _record_playlist_error(
-            db, playlist_id, stamp,
-            error_code="api_error",
-            error_summary="Yandex Music request failed",
-        )
-        return {
-            "status": "failed",
-            "run_id": run_id,
-            "error_code": "api_error",
-            "playlist_uuid": str(playlist_uuid),
-        }
+        try:
+            snapshot = client.fetch_playlist(str(playlist_uuid))
+        except YandexAuthError:
+            _finish_run(
+                db, run_id, "failed", stamp,
+                error_code="requires_reauth",
+                error_summary="Yandex authorization required",
+            )
+            _record_playlist_error(
+                db, playlist_id, stamp,
+                status="requires_reauth",
+                error_code="requires_reauth",
+                error_summary="Yandex authorization required",
+            )
+            return {
+                "status": "requires_reauth",
+                "run_id": run_id,
+                "error_code": "requires_reauth",
+                "playlist_uuid": str(playlist_uuid),
+            }
+        except YandexRateLimitError:
+            _finish_run(
+                db, run_id, "failed", stamp,
+                error_code="rate_limited",
+                error_summary="Yandex Music rate limit exceeded",
+            )
+            _record_playlist_error(
+                db, playlist_id, stamp,
+                error_code="rate_limited",
+                error_summary="Yandex Music rate limit exceeded",
+            )
+            return {
+                "status": "failed",
+                "run_id": run_id,
+                "error_code": "rate_limited",
+                "playlist_uuid": str(playlist_uuid),
+            }
+        except YandexUnavailableError:
+            _finish_run(
+                db, run_id, "failed", stamp,
+                error_code="unavailable",
+                error_summary="Yandex Music temporarily unavailable",
+            )
+            _record_playlist_error(
+                db, playlist_id, stamp,
+                error_code="unavailable",
+                error_summary="Yandex Music temporarily unavailable",
+            )
+            return {
+                "status": "failed",
+                "run_id": run_id,
+                "error_code": "unavailable",
+                "playlist_uuid": str(playlist_uuid),
+            }
+        except YandexProtocolError:
+            _finish_run(
+                db, run_id, "failed", stamp,
+                error_code="protocol_error",
+                error_summary="Yandex Music response format error",
+            )
+            _record_playlist_error(
+                db, playlist_id, stamp,
+                error_code="protocol_error",
+                error_summary="Yandex Music response format error",
+            )
+            return {
+                "status": "failed",
+                "run_id": run_id,
+                "error_code": "protocol_error",
+                "playlist_uuid": str(playlist_uuid),
+            }
+        except YandexMusicError:
+            _finish_run(
+                db, run_id, "failed", stamp,
+                error_code="api_error",
+                error_summary="Yandex Music request failed",
+            )
+            _record_playlist_error(
+                db, playlist_id, stamp,
+                error_code="api_error",
+                error_summary="Yandex Music request failed",
+            )
+            return {
+                "status": "failed",
+                "run_id": run_id,
+                "error_code": "api_error",
+                "playlist_uuid": str(playlist_uuid),
+            }
 
-    stats = apply_snapshot(db, playlist_id, run_id, snapshot, stamp)
-    try:
-        acquisition_counts = process_acquisitions(
-            db,
-            playlist_id,
-            client,
-            inbox_dir,
-            stamp=stamp,
-            max_attempts=max_attempts,
-        )
-    except YandexAuthError:
+        stats = apply_snapshot(db, playlist_id, run_id, snapshot, stamp)
+        try:
+            acquisition_counts = process_acquisitions(
+                db,
+                playlist_id,
+                client,
+                inbox_dir,
+                stamp=stamp,
+                max_attempts=max_attempts,
+            )
+        except YandexAuthError:
+            _finish_run(
+                db, run_id, "failed", stamp,
+                added_count=stats["added_count"],
+                removed_count=stats["removed_count"],
+                moved_count=stats["moved_count"],
+                error_code="requires_reauth",
+                error_summary="Yandex authorization required",
+                snapshot_hash=stats["snapshot_hash"],
+            )
+            _record_playlist_error(
+                db, playlist_id, stamp,
+                status="requires_reauth",
+                error_code="requires_reauth",
+                error_summary="Yandex authorization required",
+            )
+            return {
+                "status": "requires_reauth",
+                "run_id": run_id,
+                "error_code": "requires_reauth",
+                "playlist_uuid": str(playlist_uuid),
+            }
+
         _finish_run(
-            db, run_id, "failed", stamp,
+            db,
+            run_id,
+            "succeeded",
+            stamp,
             added_count=stats["added_count"],
             removed_count=stats["removed_count"],
             moved_count=stats["moved_count"],
-            error_code="requires_reauth",
-            error_summary="Yandex authorization required",
             snapshot_hash=stats["snapshot_hash"],
         )
+        with db.conn:
+            db.conn.execute(
+                """UPDATE yandex_playlists
+                   SET last_checked_at=?, updated_at=?
+                   WHERE id=?""",
+                (stamp, stamp, playlist_id),
+            )
+        return {
+            "status": "succeeded",
+            "run_id": run_id,
+            "playlist_uuid": str(playlist_uuid),
+            "added_count": stats["added_count"],
+            "removed_count": stats["removed_count"],
+            "moved_count": stats["moved_count"],
+            "metadata_changed_count": stats["metadata_changed_count"],
+            "snapshot_hash": stats["snapshot_hash"],
+            "acquisitions": acquisition_counts,
+        }
+    except Exception:
+        _fail_running_run(
+            db,
+            run_id,
+            stamp,
+            "internal_error",
+            "internal error while processing playlist",
+        )
         _record_playlist_error(
-            db, playlist_id, stamp,
-            status="requires_reauth",
-            error_code="requires_reauth",
-            error_summary="Yandex authorization required",
+            db,
+            playlist_id,
+            stamp,
+            error_code="internal_error",
+            error_summary="internal error while processing playlist",
         )
         return {
-            "status": "requires_reauth",
+            "status": "failed",
             "run_id": run_id,
-            "error_code": "requires_reauth",
+            "error_code": "internal_error",
             "playlist_uuid": str(playlist_uuid),
         }
-
-    _finish_run(
-        db,
-        run_id,
-        "succeeded",
-        stamp,
-        added_count=stats["added_count"],
-        removed_count=stats["removed_count"],
-        moved_count=stats["moved_count"],
-        snapshot_hash=stats["snapshot_hash"],
-    )
-    with db.conn:
-        db.conn.execute(
-            """UPDATE yandex_playlists
-               SET last_checked_at=?, updated_at=?
-               WHERE id=?""",
-            (stamp, stamp, playlist_id),
-        )
-    return {
-        "status": "succeeded",
-        "run_id": run_id,
-        "playlist_uuid": str(playlist_uuid),
-        "added_count": stats["added_count"],
-        "removed_count": stats["removed_count"],
-        "moved_count": stats["moved_count"],
-        "metadata_changed_count": stats["metadata_changed_count"],
-        "snapshot_hash": stats["snapshot_hash"],
-        "acquisitions": acquisition_counts,
-    }
 
 
 def _parse_timestamp_epoch(value: Optional[str]) -> Optional[float]:
@@ -889,18 +974,31 @@ def run_loop(
     should_stop: Optional[Callable[[], bool]] = None,
     force: bool = False,
 ) -> int:
+    forced_once = set()
+    if force:
+        for row in list_playlists(db, enabled_only=True):
+            if row["status"] == "requires_reauth":
+                forced_once.add(row["playlist_uuid"])
     while True:
         if should_stop is not None and should_stop():
             return 0
-        due = due_playlists(db, clock(), force=force)
+        due = due_playlists(db, clock(), force=False)
+        due_uuids = {row["playlist_uuid"] for row in due}
+        if forced_once:
+            for row in list_playlists(db, enabled_only=True):
+                if row["playlist_uuid"] in forced_once and row["playlist_uuid"] not in due_uuids:
+                    due.append(row)
+                    due_uuids.add(row["playlist_uuid"])
         for row in due:
+            playlist_uuid = row["playlist_uuid"]
             poll_playlist(
                 db,
-                row["playlist_uuid"],
+                playlist_uuid,
                 client,
                 inbox_dir,
-                force=force,
+                force=playlist_uuid in forced_once,
             )
+            forced_once.discard(playlist_uuid)
             if should_stop is not None and should_stop():
                 return 0
         intervals = [
@@ -909,6 +1007,16 @@ def run_loop(
         ]
         wait_seconds = max(1, min(intervals) if intervals else 60)
         sleep(wait_seconds)
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
 
 
 def _database_path(args: argparse.Namespace) -> Path:
@@ -956,11 +1064,7 @@ def main(
     register_parser = subparsers.add_parser("register", help="Register or update a monitored playlist")
     _add_common_db_args(register_parser)
     register_parser.add_argument("--playlist-uuid", default=None)
-    register_parser.add_argument(
-        "--poll-interval",
-        type=int,
-        default=int(os.environ.get("YANDEX_POLL_INTERVAL_SECONDS", "3600")),
-    )
+    register_parser.add_argument("--poll-interval", type=int, default=None)
     register_parser.add_argument("--title", default=None)
     register_parser.add_argument("--disabled", action="store_true")
 
@@ -968,11 +1072,7 @@ def main(
     _add_common_db_args(once_parser)
     once_parser.add_argument("--playlist-uuid", default=None)
     once_parser.add_argument("--token-file", default=os.environ.get("YANDEX_MUSIC_TOKEN_FILE"))
-    once_parser.add_argument(
-        "--poll-interval",
-        type=int,
-        default=int(os.environ.get("YANDEX_POLL_INTERVAL_SECONDS", "3600")),
-    )
+    once_parser.add_argument("--poll-interval", type=int, default=None)
     once_parser.add_argument("--force", action="store_true")
     once_parser.add_argument("--max-attempts", type=int, default=3)
 
@@ -1011,12 +1111,17 @@ def main(
             if not playlist_uuid:
                 print("error: --playlist-uuid is required", file=sys.stderr)
                 return 2
+            poll_interval = (
+                args.poll_interval
+                if args.poll_interval is not None
+                else _env_int("YANDEX_POLL_INTERVAL_SECONDS", 3600)
+            )
             db = CatalogDB(_database_path(args))
             try:
                 row = register_playlist(
                     db,
                     playlist_uuid,
-                    poll_interval_seconds=args.poll_interval,
+                    poll_interval_seconds=poll_interval,
                     title=args.title,
                     enabled=not args.disabled,
                 )
@@ -1030,6 +1135,11 @@ def main(
             if not playlist_uuid or not args.token_file:
                 print("error: --playlist-uuid and --token-file are required", file=sys.stderr)
                 return 2
+            poll_interval = (
+                args.poll_interval
+                if args.poll_interval is not None
+                else _env_int("YANDEX_POLL_INTERVAL_SECONDS", 3600)
+            )
             token = load_token_file(args.token_file)
             if client_factory is not None:
                 client = client_factory(token)
@@ -1042,7 +1152,7 @@ def main(
                     (playlist_uuid,),
                 ).fetchone()
                 if existing is None:
-                    register_playlist(db, playlist_uuid, poll_interval_seconds=args.poll_interval)
+                    register_playlist(db, playlist_uuid, poll_interval_seconds=poll_interval)
                 result = poll_playlist(
                     db,
                     playlist_uuid,

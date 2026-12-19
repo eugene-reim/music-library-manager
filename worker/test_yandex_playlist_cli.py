@@ -1,9 +1,12 @@
 import contextlib
 import io
 import json
+import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from catalog_core import CatalogDB
 from test_yandex_playlist import FakeMusicClient, make_snapshot, make_track
@@ -151,6 +154,49 @@ class PlaylistCliTests(unittest.TestCase):
             db.close()
         self.assertEqual(playlist["playlist_uuid"], "lk.test")
         self.assertEqual(acquisition["status"], "downloaded")
+        self.assertNotIn("access-token-secret", self.sqlite_text())
+        self.assertNotIn("refresh-token-secret", self.sqlite_text())
+
+    def test_register_requires_playlist_uuid_and_oauth_requires_configuration(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "YANDEX_PLAYLIST_UUID": "",
+                "YANDEX_MUSIC_TOKEN_FILE": "",
+                "YANDEX_OAUTH_CLIENT_ID": "",
+                "YANDEX_OAUTH_CLIENT_SECRET": "",
+            },
+        ):
+            code, _, stderr = self.run_cli(["register", "--db", str(self.db_path)])
+            self.assertEqual(code, 2)
+            self.assertIn("playlist", stderr.lower())
+
+            code, _, stderr = self.run_cli(["init-auth"])
+            self.assertEqual(code, 2)
+            self.assertIn("required", stderr.lower())
+
+    def test_invalid_poll_interval_environment_returns_clean_error(self):
+        with mock.patch.dict(os.environ, {"YANDEX_POLL_INTERVAL_SECONDS": "not-a-number"}):
+            code, _, stderr = self.run_cli([
+                "register",
+                "--db", str(self.db_path),
+                "--playlist-uuid", "lk.test",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("YANDEX_POLL_INTERVAL_SECONDS", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def sqlite_text(self):
+        conn = sqlite3.connect(self.db_path)
+        chunks = []
+        try:
+            tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                for row in conn.execute(f'SELECT * FROM "{table}"'):
+                    chunks.append(repr(tuple(row)))
+        finally:
+            conn.close()
+        return "\n".join(chunks)
 
     def test_run_loop_processes_due_playlist_until_stopped(self):
         save_token_file(self.token_path, Token(access_token="access-token-secret", expires_in=3600))

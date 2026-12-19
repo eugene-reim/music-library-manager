@@ -1,6 +1,8 @@
 import hashlib
 import json
 import os
+import re
+import stat
 import tempfile
 import time
 import urllib.error
@@ -18,6 +20,9 @@ USER_AGENT = "Yandex-Music-API"
 MUSIC_CLIENT_HEADER = "YandexMusicAndroid/24023621"
 _DOWNLOAD_SIGN_SALT = "XGRlBW9FXlekgbPrRHuSiA"
 _TRACK_CHUNK_SIZE = 100
+MAX_RETRY_AFTER = 300.0
+MAX_DOWNLOAD_INFO_BYTES = 1_000_000
+ALLOWED_DOWNLOAD_HOST_SUFFIXES = ("yandex.net", "yandex.ru", "yandex.com")
 
 
 class YandexMusicError(Exception):
@@ -53,7 +58,29 @@ class HttpResponse:
     body: bytes
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if (
+            new.scheme.lower() != "https"
+            or old.scheme.lower() != "https"
+            or new.netloc.lower() != old.netloc.lower()
+        ):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "unsafe redirect refused",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class UrllibTransport:
+    def __init__(self):
+        self._opener = urllib.request.build_opener(_SafeRedirectHandler())
+
     def request(
         self,
         method: str,
@@ -74,7 +101,7 @@ class UrllibTransport:
             request_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 response_headers = {key: value for key, value in response.headers.items()}
                 return HttpResponse(response.status, response_headers, response.read())
         except urllib.error.HTTPError as error:
@@ -139,11 +166,13 @@ class DeviceCode:
 
 def save_token_file(path: Union[str, Path], token: Token) -> None:
     path = Path(path)
+    parent_existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    if not parent_existed:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     payload = json.dumps(token.to_dict(), ensure_ascii=False, indent=2).encode("utf-8")
     fd, temp_name = tempfile.mkstemp(prefix=".yandex-token-", dir=path.parent)
     try:
@@ -165,11 +194,14 @@ def save_token_file(path: Union[str, Path], token: Token) -> None:
 def load_token_file(path: Union[str, Path]) -> Token:
     path = Path(path)
     try:
+        file_stat = path.stat()
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         raise YandexAuthError("Yandex token file not found") from None
     except OSError:
         raise YandexAuthError("Yandex token file is not readable") from None
+    if os.name == "posix" and stat.S_IMODE(file_stat.st_mode) & 0o077:
+        raise YandexAuthError("Yandex token file permissions are too broad")
     try:
         data = json.loads(raw)
     except (TypeError, ValueError):
@@ -195,7 +227,7 @@ def _parse_retry_after(headers: Dict[str, str]) -> Optional[float]:
     if value is None:
         return None
     try:
-        return max(0.0, float(value))
+        return min(MAX_RETRY_AFTER, max(0.0, float(value)))
     except (TypeError, ValueError):
         return None
 
@@ -236,7 +268,7 @@ class YandexOAuthClient:
             if error_code == "authorization_pending":
                 return YandexAuthError("authorization_pending")
             if error_code == "slow_down":
-                return YandexRateLimitError("authorization_pending")
+                return YandexRateLimitError("slow_down")
             return YandexAuthError(error_code)
         if response.status == 429:
             return YandexRateLimitError("OAuth rate limit exceeded", _parse_retry_after(response.headers))
@@ -320,7 +352,16 @@ class YandexOAuthClient:
         interval = poll_interval if poll_interval is not None else float(code.interval)
         deadline = self._clock() + (float(timeout) if timeout is not None else float(code.expires_in))
         while True:
-            token = self.poll_device_token(code.device_code)
+            try:
+                token = self.poll_device_token(code.device_code)
+            except YandexRateLimitError as error:
+                if str(error) != "slow_down":
+                    raise
+                interval += 5.0
+                if self._clock() >= deadline:
+                    raise YandexAuthError("OAuth device authorization timed out") from None
+                self._sleep(interval)
+                continue
             if token is not None:
                 return token
             if self._clock() >= deadline:
@@ -584,15 +625,20 @@ class YandexMusicClient:
         return max(permitted, key=lambda option: option.bitrate_kbps)
 
     def resolve_direct_url(self, option: "DownloadOption") -> str:
+        download_info_url = _validate_download_url(option.download_info_url)
         response = self._request_raw(
             "GET",
-            option.download_info_url,
+            download_info_url,
             headers={"User-Agent": USER_AGENT},
         )
+        if len(response.body) > MAX_DOWNLOAD_INFO_BYTES:
+            raise YandexProtocolError("download info XML is too large")
         try:
             root = ET.fromstring(response.body)
         except ET.ParseError:
             raise YandexProtocolError("invalid download info XML") from None
+        if root.tag != "download-info":
+            raise YandexProtocolError("invalid download info XML root")
 
         def node_text(tag: str) -> str:
             node = root.find(tag)
@@ -600,13 +646,24 @@ class YandexMusicClient:
                 raise YandexProtocolError(f"download info XML has no {tag}")
             return node.text.strip()
 
-        host = node_text("host")
+        host = node_text("host").lower()
         path = node_text("path")
         ts = node_text("ts")
         signature_seed = node_text("s")
-        sign_source = _DOWNLOAD_SIGN_SALT + (path[1:] if path.startswith("/") else path) + signature_seed
+        if not re.fullmatch(r"[a-z0-9.-]+", host) or host.startswith(".") or host.endswith(".") or ".." in host:
+            raise YandexProtocolError("invalid download host")
+        if not _host_is_allowed(host):
+            raise YandexProtocolError("download host is not allowed")
+        if not re.fullmatch(r"\d+", ts):
+            raise YandexProtocolError("invalid download timestamp")
+        if not re.fullmatch(r"[A-Za-z0-9+/=_-]+", signature_seed):
+            raise YandexProtocolError("invalid download signature field")
+        if not path.startswith("/") or any(ch.isspace() or ord(ch) < 32 for ch in path):
+            raise YandexProtocolError("invalid download path")
+        sign_source = _DOWNLOAD_SIGN_SALT + path[1:] + signature_seed
         sign = hashlib.md5(sign_source.encode("utf-8"), usedforsecurity=False).hexdigest()
-        return f"https://{host}/get-mp3/{sign}/{ts}{path}"
+        direct_url = f"https://{host}/get-mp3/{sign}/{ts}{path}"
+        return _validate_download_url(direct_url)
 
     def download_track(self, track_id: str) -> "DownloadPayload":
         options = self.get_download_options(track_id)
@@ -629,6 +686,35 @@ def _first_value(data: Dict[str, Any], *keys: str) -> Any:
         if key in data and data[key] is not None:
             return data[key]
     return None
+
+
+def _host_is_allowed(host: str) -> bool:
+    host = host.lower().rstrip(".")
+    return any(
+        host == suffix or host.endswith("." + suffix)
+        for suffix in ALLOWED_DOWNLOAD_HOST_SUFFIXES
+    )
+
+
+def _validate_download_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        raise YandexProtocolError("invalid download URL") from None
+    if parsed.scheme.lower() != "https":
+        raise YandexProtocolError("download URL must use HTTPS")
+    if parsed.username is not None or parsed.password is not None:
+        raise YandexProtocolError("download URL must not include credentials")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise YandexProtocolError("invalid download URL port") from None
+    if port not in (None, 443):
+        raise YandexProtocolError("unsupported download URL port")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or not _host_is_allowed(hostname):
+        raise YandexProtocolError("download URL host is not allowed")
+    return urllib.parse.urlunsplit(parsed)
 
 
 def _positive_int(value: Any) -> Optional[int]:

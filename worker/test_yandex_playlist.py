@@ -1,7 +1,9 @@
 import sqlite3
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from catalog_core import CatalogDB, SCHEMA, classify_version
 from yandex_music_client import (
@@ -17,6 +19,7 @@ from yandex_playlist_monitor import (
     list_playlists,
     poll_playlist,
     register_playlist,
+    run_loop,
 )
 
 
@@ -376,6 +379,179 @@ class PlaylistMonitorTests(unittest.TestCase):
         self.assertEqual(by_uuid["lk.other"]["poll_interval_seconds"], 180)
         self.assertEqual(by_uuid["lk.other"]["title"], "Other Renamed")
         self.assertEqual(len([row for row in rows if row["playlist_uuid"] == "lk.other"]), 1)
+
+    def test_unexpected_exception_marks_run_failed_and_next_poll_recovers(self):
+        snapshot = make_snapshot("lk.test", [make_track("101:201", "Song A", position=0)])
+        client = FakeMusicClient([snapshot, snapshot])
+        with mock.patch("yandex_playlist_monitor._write_inbox_file", side_effect=OSError("disk full")):
+            failed = poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["error_code"], "internal_error")
+        run = self.db.conn.execute(
+            "SELECT status, error_code, finished_at FROM yandex_playlist_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["error_code"], "internal_error")
+        self.assertIsNotNone(run["finished_at"])
+
+        recovered = poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:10:00+00:00")
+        self.assertEqual(recovered["status"], "succeeded")
+        self.assertEqual(len(client.download_calls), 2)
+        self.assertEqual(len(list(self.inbox.iterdir())), 1)
+
+    def test_stale_running_run_is_recovered(self):
+        playlist_id = self.db.conn.execute(
+            "SELECT id FROM yandex_playlists WHERE playlist_uuid='lk.test'"
+        ).fetchone()[0]
+        self.db.conn.execute(
+            "INSERT INTO yandex_playlist_runs(playlist_id, status, started_at) VALUES(?, 'running', ?)",
+            (playlist_id, "2000-01-01T00:00:00+00:00"),
+        )
+        self.db.conn.commit()
+        client = FakeMusicClient([make_snapshot("lk.test", [make_track("101:201", "Song A", position=0)])])
+        result = poll_playlist(
+            self.db,
+            "lk.test",
+            client,
+            self.inbox,
+            now="2026-01-01T00:00:00+00:00",
+            stale_run_seconds=3600,
+        )
+        self.assertEqual(result["status"], "succeeded")
+        old_run = self.db.conn.execute(
+            "SELECT status, error_code FROM yandex_playlist_runs ORDER BY id LIMIT 1"
+        ).fetchone()
+        self.assertEqual(old_run["status"], "failed")
+        self.assertEqual(old_run["error_code"], "stale_run")
+
+    def test_auth_failure_during_acquisition_marks_run_failed(self):
+        client = FakeMusicClient(
+            [make_snapshot("lk.test", [make_track("101:201", "Song A", position=0)])],
+            downloads={"101:201": YandexAuthError("expired")},
+        )
+        result = poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        self.assertEqual(result["status"], "requires_reauth")
+        run = self.db.conn.execute(
+            "SELECT status, error_code FROM yandex_playlist_runs ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["error_code"], "requires_reauth")
+        playlist = self.db.conn.execute(
+            "SELECT status FROM yandex_playlists WHERE playlist_uuid='lk.test'"
+        ).fetchone()
+        self.assertEqual(playlist["status"], "requires_reauth")
+        acquisition = self.db.conn.execute(
+            "SELECT status, attempts FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertEqual(acquisition["status"], "pending")
+        self.assertEqual(acquisition["attempts"], 1)
+
+    def test_rate_limit_during_acquisition_stops_batch_and_defers_without_attempt(self):
+        snapshot = make_snapshot("lk.test", [
+            make_track("101:201", "Song A", position=0),
+            make_track("102:202", "Song B", position=1),
+        ])
+        client = FakeMusicClient(
+            [snapshot],
+            downloads={"101:201": YandexRateLimitError("limited", 60)},
+        )
+        poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        self.assertEqual(client.download_calls, ["101:201"])
+        rows = {
+            row["track_id"]: row
+            for row in self.db.conn.execute(
+                "SELECT track_id, status, attempts, last_error_code FROM yandex_playlist_acquisitions"
+            ).fetchall()
+        }
+        self.assertEqual(rows["101:201"]["status"], "pending")
+        self.assertEqual(rows["101:201"]["attempts"], 0)
+        self.assertEqual(rows["101:201"]["last_error_code"], "rate_limited")
+        self.assertEqual(rows["102:202"]["status"], "pending")
+        self.assertEqual(rows["102:202"]["attempts"], 0)
+        self.assertIsNone(rows["102:202"]["last_error_code"])
+
+    def test_unavailable_track_with_missing_metadata_is_restricted(self):
+        client = FakeMusicClient([
+            make_snapshot("lk.test", [
+                make_track("101:201", "", artists=(), album=None, duration_ms=None, available=False, position=0),
+            ])
+        ])
+        poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        row = self.db.conn.execute(
+            "SELECT status, last_error_code FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertEqual(row["status"], "restricted")
+        self.assertEqual(row["last_error_code"], "unavailable")
+        self.assertEqual(client.download_calls, [])
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_catalog_match_with_unknown_duration_requires_review(self):
+        add_local_file(self.db, "Song A", "Artist A", 200.0, "Artist A/Song A.mp3", "sha-a")
+        client = FakeMusicClient([
+            make_snapshot("lk.test", [
+                make_track("101:201", "Song A", artists=("Artist A",), duration_ms=None, position=0),
+            ])
+        ])
+        poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        row = self.db.conn.execute(
+            "SELECT status FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertEqual(row["status"], "review")
+        self.assertEqual(client.download_calls, [])
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_downloaded_filename_is_sanitized_and_stays_in_inbox(self):
+        client = FakeMusicClient([
+            make_snapshot("lk.test", [
+                make_track(
+                    "101:201",
+                    "../../Song A",
+                    artists=("../Artist/Sub",),
+                    album="../../Album",
+                    position=0,
+                ),
+            ])
+        ])
+        poll_playlist(self.db, "lk.test", client, self.inbox, now="2026-01-01T00:00:00+00:00")
+        files = [path for path in self.inbox.rglob("*") if path.is_file()]
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].parent.resolve(), self.inbox.resolve())
+        self.assertNotIn("..", files[0].name)
+        self.assertFalse((self.inbox.parent / "Song A").exists())
+        row = self.db.conn.execute(
+            "SELECT inbox_path FROM yandex_playlist_acquisitions WHERE track_id='101:201'"
+        ).fetchone()
+        self.assertTrue(row["inbox_path"])
+        self.assertNotIn("/", row["inbox_path"])
+        self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o644)
+
+    def test_run_loop_force_retries_paused_playlist_only_once(self):
+        self.db.conn.execute(
+            "UPDATE yandex_playlists SET status='requires_reauth', last_checked_at=? WHERE playlist_uuid='lk.test'",
+            ("2026-01-01T00:00:00+00:00",),
+        )
+        self.db.conn.commit()
+        client = FakeMusicClient([YandexAuthError("expired"), YandexAuthError("expired")])
+        now = {"value": 2000000000.0}
+        checks = {"count": 0}
+
+        def should_stop():
+            checks["count"] += 1
+            return checks["count"] >= 4
+
+        def sleep(seconds):
+            now["value"] += max(1.0, seconds)
+
+        run_loop(
+            self.db,
+            client,
+            self.inbox,
+            sleep=sleep,
+            clock=lambda: now["value"],
+            should_stop=should_stop,
+            force=True,
+        )
+        self.assertEqual(len(client.fetch_calls), 1)
 
 
 if __name__ == "__main__":
