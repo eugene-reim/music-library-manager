@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -519,6 +519,70 @@ CREATE INDEX IF NOT EXISTS idx_duplicate_checks_source
     ON duplicate_checks(source);
 CREATE INDEX IF NOT EXISTS idx_duplicate_checks_checked_at
     ON duplicate_checks(checked_at);
+CREATE TABLE IF NOT EXISTS sync_run (
+    id TEXT PRIMARY KEY NOT NULL,
+    connection_id TEXT NOT NULL DEFAULT 'default',
+    playlist_uuid TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'cancelled')),
+    started_at TEXT NOT NULL,
+    heartbeat_at TEXT,
+    finished_at TEXT,
+    added_count INTEGER NOT NULL DEFAULT 0,
+    removed_count INTEGER NOT NULL DEFAULT 0,
+    moved_count INTEGER NOT NULL DEFAULT 0,
+    matched_count INTEGER NOT NULL DEFAULT 0,
+    missing_count INTEGER NOT NULL DEFAULT 0,
+    uncertain_count INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    error_summary TEXT,
+    snapshot_hash TEXT,
+    legacy_playlist_run_id INTEGER,
+    created_at TEXT NOT NULL,
+    trigger_type TEXT NOT NULL DEFAULT 'manual',
+    diff_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS sync_item (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT REFERENCES sync_run(id) ON DELETE CASCADE,
+    connection_id TEXT NOT NULL DEFAULT 'default',
+    playlist_uuid TEXT,
+    track_id TEXT NOT NULL,
+    recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
+    file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('present', 'missing', 'uncertain_match', 'source_unavailable', 'removed_from_favorites')
+    ),
+    title TEXT,
+    artists_json TEXT NOT NULL DEFAULT '[]',
+    album TEXT,
+    duration_ms INTEGER,
+    album_id TEXT,
+    isrc TEXT,
+    position INTEGER,
+    available INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT,
+    last_seen_at TEXT,
+    removed_at TEXT,
+    metadata_hash TEXT,
+    legacy_playlist_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    CHECK (run_id IS NOT NULL OR playlist_uuid IS NOT NULL)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_run_started_at ON sync_run(started_at);
+CREATE INDEX IF NOT EXISTS idx_sync_run_favorites ON sync_run(connection_id, status, started_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_run_active_favorites
+    ON sync_run(connection_id) WHERE playlist_uuid IS NULL AND status = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_run_legacy_playlist_run
+    ON sync_run(legacy_playlist_run_id) WHERE legacy_playlist_run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sync_item_run_status ON sync_item(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_sync_item_status ON sync_item(status);
+CREATE INDEX IF NOT EXISTS idx_sync_item_recording ON sync_item(recording_id);
+CREATE INDEX IF NOT EXISTS idx_sync_item_file ON sync_item(file_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_item_legacy_snapshot
+    ON sync_item(playlist_uuid, track_id) WHERE run_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_item_run_track
+    ON sync_item(run_id, track_id) WHERE run_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     type TEXT NOT NULL,
@@ -827,6 +891,10 @@ class CatalogDB:
             },
             "sources": {
                 "quality_upgrade_id": "quality_upgrade_id INTEGER REFERENCES quality_upgrades(id) ON DELETE CASCADE",
+            },
+            "sync_run": {
+                "trigger_type": "trigger_type TEXT NOT NULL DEFAULT 'manual'",
+                "diff_json": "diff_json TEXT NOT NULL DEFAULT '{}'",
             },
         }
         for table, columns in additions.items():

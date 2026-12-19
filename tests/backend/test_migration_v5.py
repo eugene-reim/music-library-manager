@@ -95,7 +95,7 @@ def test_fresh_upgrade_head_creates_worker_runtime_schema(tmp_path):
 
     connection = sqlite3.connect(database_path)
     try:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_worker_runtime"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
     finally:
         connection.close()
 
@@ -160,7 +160,7 @@ def test_upgrade_from_0004_cancels_duplicate_active_ingest_jobs(tmp_path):
                 (STAMP, STAMP),
             )
         connection.rollback()
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0005_worker_runtime"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
     finally:
         connection.close()
 
@@ -270,9 +270,9 @@ def test_worker_catalog_creates_heartbeat_table_index_and_reports_schema_version
     database_path = tmp_path / "worker.sqlite3"
     db = CatalogDB(database_path)
     try:
-        assert SCHEMA_VERSION == 6
-        assert db._schema_version() == 6
-        assert db.migrate() == 6
+        assert SCHEMA_VERSION == 7
+        assert db._schema_version() == 7
+        assert db.migrate() == 7
         assert column_names(database_path, "worker_heartbeats") == HEARTBEAT_COLUMNS
         indexes = index_sql(database_path)
         assert "uq_jobs_active_ingest_snapshot" in indexes
@@ -285,7 +285,7 @@ def test_worker_catalog_creates_heartbeat_table_index_and_reports_schema_version
         version = db.conn.execute(
             "SELECT value FROM schema_meta WHERE key='schema_version'"
         ).fetchone()[0]
-        assert version == "6"
+        assert version == "7"
     finally:
         db.close()
 
@@ -331,7 +331,7 @@ def test_worker_catalog_upgrade_from_v5_cancels_duplicate_active_jobs(tmp_path):
 
     db = CatalogDB(database_path)
     try:
-        assert db._schema_version() == 6
+        assert db._schema_version() == 7
         assert column_names(database_path, "worker_heartbeats") == HEARTBEAT_COLUMNS
         jobs = {
             row["id"]: dict(row)

@@ -25,7 +25,7 @@ class WorkerSchemaQualityColumnsTests(unittest.TestCase):
                 ).fetchone()[0]
             finally:
                 db.close()
-            self.assertEqual(version, "6")
+            self.assertEqual(version, "7")
             self.assertIn("revision", columns(path, "files"))
             self.assertIn("revision", columns(path, "review_queue"))
             self.assertTrue({"candidate_file_id", "revision"}.issubset(columns(path, "quality_upgrades")))
@@ -115,7 +115,7 @@ class WorkerSchemaQualityColumnsTests(unittest.TestCase):
             finally:
                 db.close()
 
-            self.assertEqual(version, "6")
+            self.assertEqual(version, "7")
             self.assertEqual(file_count, 1)
             self.assertEqual((source["file_id"], source["url"]), (1, "https://example.invalid/song"))
             self.assertEqual(upgrade["status"], "pending")
