@@ -1,48 +1,48 @@
-# Видение продукта
+# Product Vision
 
-## Проблема
+## Problem
 
-Домашняя музыкальная библиотека требует ручной проверки метаданных, контроля версий, поиска дубликатов, отслеживания качества и сверки с избранным Яндекс Музыки. Разрозненные скрипты уже выполнили большую часть восстановления, но оператору нужен единый современный инструмент.
+A home music library requires manual metadata validation, version control, duplicate detection, quality tracking and reconciliation with Yandex Music favorites. Disconnected scripts have already done much of the recovery work, but an operator needs one modern tool.
 
-## Цель
+## Goal
 
-Создать локальный Docker-сервис, который объединяет каталогизацию, проверку метаданных, синхронизацию избранного и наглядный веб-интерфейс, не разрушая существующую библиотеку и не смешивая уникальные версии записей.
+Create a local Docker service that combines cataloging, metadata validation, favorites synchronization and a clear web interface without destroying the existing library or merging unique recording versions.
 
-## Пользовательские сценарии
+## User scenarios
 
-1. Новый трек или альбом попадает в `Music/inbox`.
-2. Сервис проверяет декодирование, формат, SHA256, Chromaprint и метаданные.
-3. Сервис определяет версию, проверяет дубликаты и либо импортирует запись, либо помещает её в очередь проверки.
-4. В веб-интерфейсе пользователь видит карточку проблемного импорта, исправляет метаданные и подтверждает или отклоняет запись.
-5. Пользователь видит в карточках и графиках состав библиотеки, качество, Lossy-кандидатов и состояние синхронизации.
-6. Сервис сверяет избранное Яндекс Музыки с локальной библиотекой и показывает отсутствующие треки.
-7. Отсутствующие треки загружаются разрешённым способом в `inbox` и проходят тот же конвейер.
-8. Пользователь открывает список кандидатов на улучшение качества и переходит к источнику загрузки.
-9. Появляется лучшая версия. Сервис проводит её через проверку и сохраняет связь с существующей записью.
+1. A new track or album arrives in `Music/inbox`.
+2. The service checks decoding, format, SHA256, Chromaprint and metadata.
+3. The service identifies the version, checks duplicates and either imports the recording or places it in the review queue.
+4. In the web interface the user sees a questionable import card, corrects metadata and approves or rejects the record.
+5. The user sees library composition, quality, Lossy candidates and synchronization state in cards and charts.
+6. The service compares Yandex Music favorites with the local library and shows missing tracks.
+7. Missing tracks are downloaded through permitted methods into `inbox` and go through the same pipeline.
+8. The user opens the quality upgrade candidate list and follows the download source link.
+9. A better version appears. The service validates it and preserves the link to the existing recording.
 
-## Требования к качеству
+## Quality requirements
 
-- Оригинальный 24-битный Lossless.
-- Оригинальный 16-битный Lossless.
-- MP3 320 кбит/с.
-- Другие Lossy-версии, если лучшего источника нет.
-- Запрещено выдавать перекодированный Lossy за Lossless.
-- Похожие записи не объединяются автоматически: original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up и другие версии учитываются отдельно.
-- Уникальные версии и старая коллекция не удаляются без явного решения пользователя.
+- Original 24-bit Lossless.
+- Original 16-bit Lossless.
+- MP3 320 kbps.
+- Other Lossy versions when no better source exists.
+- Transcoding Lossy into Lossless is forbidden.
+- Similar recordings are not merged automatically: original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up and other versions are tracked separately.
+- Unique versions and the old collection are not deleted without an explicit user decision.
 
-## Яндекс Музыка
+## Yandex Music
 
-- Использовать авторизацию пользователя и разрешённые API.
-- Не раскрывать токены в интерфейсе, логах и issue.
-- Не обходить ограничения доступа.
-- Не тащить сторонний загрузчик как зависимость: нужна минимальная собственная реализация требуемых операций.
-- Удаление из избранного не является командой удаления локального файла.
+- Use user authorization and permitted APIs.
+- Never expose tokens in the interface, logs or issues.
+- Do not bypass access restrictions.
+- Do not depend on a third-party downloader: use a minimal in-house implementation of the required operations.
+- Removal from favorites is not a command to delete a local file.
 
-## Не цели
+## Non-goals
 
-- Публичный стриминговый сервис.
-- Замена Navidrome или Music Assistant.
-- Массовое удаление библиотеки.
-- Автоматическое объединение спорных версий.
-- Обход DRM, платного доступа или лицензионных ограничений.
-- Хранение секретов и музыкальных файлов в git.
+- A public streaming service.
+- A replacement for Navidrome or Music Assistant.
+- Bulk library deletion.
+- Automatic merging of questionable versions.
+- Bypassing DRM, paid access or licensing restrictions.
+- Storing secrets or music files in git.

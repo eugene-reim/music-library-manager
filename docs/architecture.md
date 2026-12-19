@@ -1,115 +1,190 @@
-# Архитектура
+# Architecture
 
-## Текущая основа
+## Purpose
 
-Сейчас работает worker каталогизации, размещённый в существующем Compose-проекте `media` на сервере. Он использует Beets для импорта и записи файлов, Mutagen для тегов и отдельную SQLite-базу каталога.
+The target architecture evolves the existing local cataloging worker into a single service with a web interface, API, background jobs and Yandex Music favorites synchronization. The product is deployed in the existing `media` Compose project and does not create an independent stack.
 
-Текущий поток:
+Detailed contracts for the API, jobs, errors, retry, audit and data ownership are defined in [api-contracts.md](api-contracts.md). Accepted decisions are recorded in [ADR 0002](decisions/0002-api-boundaries-and-data-flow.md), and the technology baseline is in [ADR 0001](decisions/0001-technology-baseline.md).
+
+## Current foundation
+
+The `music-catalog` cataloging worker currently runs in the `media` Compose project on the server. It uses Beets for importing and moving files, Mutagen for tags and a separate catalog SQLite database.
+
+Current pipeline:
 
 ```text
 inbox
-  -> стабилизация файла
-  -> FFprobe и полное декодирование FFmpeg с -xerror
-  -> SHA256 и Chromaprint
-  -> классификация версии
-  -> проверка точных и акустических дубликатов
-  -> MusicBrainz или ручное подтверждение
-  -> Beets: перенос в library
-  -> Mutagen: запись чистых тегов
+  -> file stabilization
+  -> FFprobe and full FFmpeg decoding with -xerror
+  -> SHA256 and Chromaprint
+  -> version classification
+  -> exact and acoustic duplicate checks
+  -> MusicBrainz or manual confirmation
+  -> Beets: move to library
+  -> Mutagen: write clean tags
   -> catalog.sqlite3
 ```
 
-Спорные записи, повреждённые файлы и дубликаты попадают в `quarantine` и `review_queue`.
+Questionable records, damaged files and duplicates go to `quarantine` and `review_queue`. The current worker remains the sole owner of runtime volumes and the database until a separately approved transition to the new architecture.
 
-## Целевые компоненты
+The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`) and the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI health/meta/artists skeleton). These pieces are transitional: full API implementation, background job orchestration, web UI and Compose service wiring are still future work.
+
+## Target components
 
 ```text
-+----------------------+
-|  React web interface |
-+----------+-----------+
-           |
-+----------v-----------+
-| FastAPI web/API      |
-| - library queries    |
-| - review workflow    |
-| - dashboard          |
-| - settings           |
-+----------+-----------+
-           |
-+----------v-----------+
-| Catalog database     |
-| SQLite WAL           |
-| migrations via       |
-| Alembic              |
-+----------+-----------+
-           |
-+----------v-----------+
-| Worker process       |
-| - inbox ingestion    |
-| - metadata matching  |
-| - duplicates         |
-| - quality ledger     |
-| - Yandex sync jobs   |
-+----------+-----------+
-           |
-+----------v-----------+
-| Music files          |
-| inbox/library/       |
-| quarantine           |
-+----------------------+
++---------------------------+
+| React web interface       |
+| (browser, /api/v1)        |
++-------------+-------------+
+              |
++-------------v-------------+
+| Web/API (FastAPI)         |
+| - catalog read models     |
+| - review commands         |
+| - jobs and idempotency    |
+| - audit intake            |
++------+--------------+-----+
+       | read         | write intents/jobs/audit
++------v--------------v-----+
+| SQLite WAL catalog        |
+| domain and operational    |
+| tables, Alembic           |
++------+--------------+-----+
+       | read/claim   | state/audit
++------v--------------v-----+
+| Worker process            |
+| - inbox pipeline          |
+| - review apply            |
+| - quality/sync/fetch jobs |
+| - sole file writer        |
++---+--------+----------+---+
+    |        |          |
+    v        v          v
+ Music/inbox  Music/library  Music/quarantine
+    ^
+    | atomic handoff of a complete file
++---+---------------------+
+| Worker adapters:        |
+| Yandex Music, MusicBrainz|
++-------------------------+
 ```
 
-## Развёртывание
+### Web UI
 
-- Использовать существующий Compose-проект `media` на сервере.
-- Не создавать отдельный независимый Compose-стек.
-- Собрать один Docker-образ приложения.
-- Запускать из него web/API и worker с разными entrypoint и общими томами.
-- Монтировать только необходимые каталоги: `inbox`, `library`, `quarantine`, `database`.
-- Секреты передавать через внешний env/secret-файл, не через git.
-- Настройки Navidrome и Music Assistant менять только после проверки полноты библиотеки и готовности плана отката.
+- React, TypeScript, Vite, TanStack Query, Tailwind CSS, shadcn/ui and Recharts.
+- Static files are built into the frontend and served by web/API.
+- Talks only to `/api/v1`, does not read SQLite or files and does not store the Yandex Music token.
+- Pages: overview, library, import review queue, quality upgrades, Yandex Music, service status.
 
-## Backend и worker
+### Web/API
 
-- Python 3.12.
-- FastAPI и Pydantic для API.
-- SQLAlchemy 2 и Alembic для модели и миграций.
-- SQLite WAL как локальная база каталога.
-- httpx для MusicBrainz и Яндекс Музыки.
-- Простые фоновые задания с идемпотентными очередями и историей.
-- Тяжёлые операции импорта и синхронизации не блокируют API.
+- FastAPI, Pydantic, SQLAlchemy 2.
+- Serves catalog read models and accepts user commands.
+- Validates requests, checks `If-Match`/`revision`, and writes `idempotency_keys`, incoming `jobs` and `audit_events` in short transactions.
+- Returns `202 Accepted` for commands that require background processing.
+- Does not run long imports, decoding, synchronization or external API calls.
+- Does not modify catalog domain tables or file volumes directly. Changes happen through worker jobs.
 
-## Frontend
+### Worker
 
-- React и TypeScript.
-- Vite.
-- TanStack Query для серверного состояния.
-- Tailwind CSS и shadcn/ui для компонентов.
-- Recharts для графиков.
-- Страницы: обзор, библиотека, очередь импорта, улучшение качества, Яндекс Музыка, состояние сервиса.
-- Интерфейс должен быть адаптивным и пригодным для локального использования без лишней настройки.
+- Python 3.12, the existing audio pipeline, Beets as a tagging and file movement tool, Mutagen for tags, FFprobe, FFmpeg with `-xerror`, SHA256 and Chromaprint through `fpcalc`.
+- Sole writer of the domain catalog and `inbox`, `library`, `quarantine` volumes.
+- Claims jobs from SQLite atomically with a lease, executes them idempotently and records results in the catalog, history and audit.
+- Calls MusicBrainz and Yandex Music adapters only from the worker process.
+- Provides reliable file processing, crash recovery, quarantine and preservation of unique versions.
 
-## Синхронизация Яндекс Музыки
+### SQLite catalog and operational state
 
-- Собственный минимальный клиент нужных методов API.
-- Без зависимости от `yandex-music-downloader`.
-- Токен хранится вне git и не отображается в интерфейсе.
-- Сервис получает избранные треки, сравнивает их с локальным каталогом по доступным идентификаторам, метаданным и отпечаткам.
-- Отсутствующие треки передаются в `inbox`.
-- События синхронизации и ошибки сохраняются в истории.
-- Удаление из избранного фиксируется, но не удаляет локальный файл.
+- One SQLite file in WAL mode on the `database` volume, with Alembic migrations.
+- Domain tables: `artists`, `works`, `recordings`, `recording_artists`, `releases`, `release_tracks`, `files`, `sources`, `quality_upgrades`, `review_queue`, `import_history`, `manual_overrides`.
+- Operational tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events`, `sync_run`, `sync_item`.
+- Domain tables are owned by worker for writing. Web/API reads them and creates only commands, idempotency keys and audit records.
+- `audit_events` is append-only and is not modified through the API.
+- Transactions are short; external calls and file operations do not hold the SQLite lock.
+- Schema changes require a migration, backup and verification against the existing database.
 
-## Очередь улучшения качества
+### File volumes
 
-- Каждый файл получает паспорт: кодек, битрейт, частоту, разрядность, потери, источник, SHA256, Chromaprint.
-- Lossy-файлы автоматически становятся кандидатами на улучшение.
-- Кандидат содержит ссылку на разрешённый источник, если она известна.
-- Замена файла сохраняет идентификатор записи, версию и историю.
-- Автоматическая перекодировка запрещена.
+- `inbox`: ingress zone for users, import scripts and permitted downloads. Producers write a hidden temporary file and rename it atomically. Worker claims stabilized files and moves them to `library` or `quarantine`.
+- `library`: the only active library. Worker is the only writer. Navidrome and Music Assistant read the volume read-only.
+- `quarantine`: files under review or with errors, plus `.reason.json`; also holds validated `pending-replacement/` candidates and retained `replaced/` copies. Worker is the only writer. An `approve`/`requeue` decision returns the file to `inbox`; `reject` does not delete the file.
+- `database`: SQLite and WAL/SHM companion files; backups stay outside git.
+- Writing to the same volume from both the old `music-catalog` and the new worker at the same time is forbidden. Ownership transfer happens only through a separate plan with backup and verification.
 
-## Безопасность
+### Adapters and external sources
 
-- Никаких токенов и cookies в git, логах и публичных issue.
-- Никакого обхода авторизации, DRM и лимитов.
-- Загружать можно только из источников, которые разрешают такую загрузку.
-- Операции удаления и production cutover требуют явного подтверждения.
+- The Yandex Music adapter is a minimal in-house worker library with no dependency on `yandex-music-downloader`.
+- Only user authorization and permitted APIs are used, respecting limits and `Retry-After`.
+- The token is stored in an external secret file or worker environment and never enters git, SQLite, the API, logs or audit.
+- Worker fetches favorites, matches them with the catalog and downloads permitted tracks into temporary staging. The completed file atomically enters `inbox` and goes through the same import pipeline.
+- MusicBrainz and other permitted sources are called only by worker through adapters. Source errors or outages never delete local files.
+- Removal from favorites is recorded as user intent and never deletes the local file.
+
+## Data flows
+
+### Import from inbox
+
+1. A producer places a complete file in `inbox`.
+2. Worker detects file stabilization and creates/runs `ingest.process`.
+3. FFprobe and full decoding validate the file, then SHA256 and Chromaprint are calculated.
+4. The classifier identifies the version and flags: original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up and others.
+5. Exact duplicates are checked by SHA256, and acoustic duplicates by Chromaprint and version.
+6. MusicBrainz searches for an exact match; ambiguity, no match, a similar version or a version collision sends the record to `quarantine` and `review_queue`.
+7. An exact match is imported through Beets into `library`, and Mutagen writes tags.
+8. Worker updates the domain catalog, history, sources, quality and audit in short transactions.
+
+### Review decision
+
+1. Web/API receives `approve`, `reject` or `requeue` with `Idempotency-Key` and `If-Match`.
+2. The `review.apply` job, idempotency key and audit record are created in one transaction.
+3. Worker verifies the current status and `revision`, applies the decision and updates the catalog/history.
+4. `approve` and `requeue` move the file from `quarantine` to `inbox` and enqueue `ingest.process`. `reject` closes the record without deleting the file.
+5. Retrying a job after a failure does not duplicate the move or history.
+
+### Quality and upgrades
+
+- Every active file receives a passport: codec, bitrate, sample rate, bit depth, duration, Lossless flag, SHA256, Chromaprint, source and quality rank.
+- Quality priority: 24-bit Lossless, 16-bit Lossless, MP3 320 kbps, other available Lossy.
+- Lossy files become upgrade candidates through `quality.scan` or during import.
+- A candidate stores a permitted source link when known. Automatic Lossy to Lossless transcoding is forbidden.
+- When a validated better same-version file arrives while an active copy exists, `ingest.process` stages it as `pending_replacement` under `quarantine/pending-replacement/...` and links it to the candidate. It never replaces the active file automatically; at most one active candidate is allowed per upgrade, recording and version, and a distinct second incoming file is quarantined as `replacement_candidate_exists` instead of overwriting the candidate link.
+- Explicit `quality.apply` moves the candidate into `library`, marks the old file `replaced`, preserves recording/version/history and either retains the old physical copy under `quarantine/replaced/...` or, with explicit delete confirmation, deletes it after the new active file is verified and marks the old file `purged`. Retained replaced copies or staged candidates require explicit `file.purge` confirmation before physical deletion.
+
+### Yandex Music synchronization
+
+1. The user or a schedule triggers `POST /api/v1/yandex/sync`; the API creates a job.
+2. Worker fetches favorites and metadata through the adapter and creates `sync_run` and `sync_item` records.
+3. Matching uses stable identifiers, ISRC, metadata and fingerprint with a confidence level; uncertain matches go to review.
+4. Missing tracks appear in the interface. For a permitted source the user can request `source.fetch`.
+5. Download goes only into worker staging; the completed file enters `inbox` and goes through the shared pipeline.
+6. Removal from favorites is recorded in synchronization history and never deletes a local file.
+
+## Deployment in the media Compose project
+
+- The existing Compose project `/opt/docker/media/compose.yml` is used; no separate independent Compose stack is created.
+- One Docker image is built for the product.
+- Two services run from the image with different entrypoints: web/API and worker. They share volumes and one SQLite file.
+- Only required directories are mounted: `inbox`, `library`, `quarantine`, `database` and configuration. The Yandex Music secret is available only to worker.
+- Existing services, volumes and Navidrome/Music Assistant settings are not changed by this architecture task. Production cutover happens after library parity verification, migration and a rollback plan.
+- Runtime directory `/home/eugene/.local/share/music-library-comparison-hpFIHh`, the running `music-catalog`, the homelab server and bulk import are not touched.
+
+## Responsibility boundaries
+
+| Component | Owns | Does not do |
+| --- | --- | --- |
+| Web UI | Display and user input | Does not read the database or files, does not store tokens |
+| Web/API | HTTP contract, read models, commands, jobs, idempotency, audit intake | Does not write the domain catalog, move files or call external APIs |
+| Worker | Domain catalog, file volumes, job execution, adapters | Does not serve HTTP or bypass source restrictions |
+| SQLite | Unified catalog and operational job state | Is not audio file storage |
+| `inbox`/`library`/`quarantine` | Physical audio files and quarantine reasons | Is not the source of truth for metadata |
+| Yandex adapter | Authorized API calls and downloads into staging | Does not write the domain catalog, expose tokens or bypass DRM and limits |
+| Compose `media` | Service placement, volumes and secrets | Does not create a new independent stack |
+
+## Security and safety
+
+- No tokens or cookies in git, logs, the interface, audit or public issues.
+- No bypassing authentication, DRM or limits.
+- Downloads are allowed only from sources that permit the requested download.
+- Questionable versions and unique records are never deleted automatically; automatic merging of similar versions is forbidden.
+- Deletion operations, production cutover and changes to the old collection require explicit confirmation.
+- Backups are created before significant data changes; runtime data stays outside git.

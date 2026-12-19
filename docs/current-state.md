@@ -1,38 +1,43 @@
-# Текущее состояние
+# Current State
 
-## Что уже существует
+## What already exists
 
-- Работающий Docker-сервис `music-catalog` в Compose-проекте `media`.
-- Приём файлов через `/home/eugene/Music/inbox`.
-- Проверка FFprobe и полного декодирования FFmpeg с `-xerror`.
-- SHA256, Chromaprint через `fpcalc`, классификация версий и защита уникальных записей.
-- Проверка точных и акустических дубликатов.
-- Консервативное сопоставление с MusicBrainz и ручная очередь `metadata_review`.
-- Импорт через Beets и запись чистых тегов через Mutagen.
-- Отдельная SQLite-база каталога `/home/eugene/Music/database/catalog.sqlite3`.
-- Административный CLI для списка, подтверждения, отклонения и повторной постановки записей.
-- Массовый импорт партиями через скрипты `bulk_import.py` и `run_bulk_all.py`.
+- A running Docker service `music-catalog` in the `media` Compose project.
+- File intake through `/home/eugene/Music/inbox`.
+- FFprobe validation and full FFmpeg decoding with `-xerror`.
+- SHA256, Chromaprint through `fpcalc`, version classification and unique recording protection.
+- Exact and acoustic duplicate checks.
+- Conservative MusicBrainz matching and a manual `metadata_review` queue.
+- Import through Beets and clean tag writing through Mutagen.
+- A separate catalog SQLite database at `/home/eugene/Music/database/catalog.sqlite3`.
+- An administrative CLI for listing, approving, rejecting and requeueing records.
+- Batch bulk import through `bulk_import.py` and `run_bulk_all.py`.
+- Standalone Yandex Music playlist monitor CLI with OAuth Device Flow, playlist diffs and one-way acquisition into `inbox`.
+- Initial `backend` package: FastAPI app factory, Pydantic settings, SQLAlchemy 2/Alembic baseline, SQLite WAL configuration and typed health, meta and artists skeleton endpoints.
 
-## Где находятся рабочие данные
+## Where runtime data lives
 
-Runtime-данные не входят в репозиторий и остаются вне git:
+Runtime data is not part of the repository and stays outside git:
 
-- SQLite-база каталога.
-- Конфигурация и база Beets.
-- Очередь, отчёты, резервные копии и журналы.
-- Аудиофайлы `inbox`, `library`, `quarantine`.
+- SQLite catalog database.
+- Beets configuration and database.
+- Queue, reports, backups and logs.
+- Audio files in `inbox`, `library` and `quarantine`.
 
-Репозиторий содержит только исходный код, тесты и документацию. На момент создания репозитория массовый импорт продолжал работать, поэтому его runtime-скрипты и журнал не перемещались и не останавливались.
+The repository contains only source code, tests and documentation. At repository creation time, bulk import was still running, so its runtime scripts and logs were not moved or stopped.
 
-## Известные ограничения текущего worker
+## Known limitations of the current worker
 
-- Автоматически принимается только совпадение с MusicBrainz по строгим правилам.
-- Записи с неполными тегами требуют ручного решения.
-- Похожие версии и коллизии оставляются в очереди.
-- Новые обложки из интернета пока не загружаются.
-- Веб-интерфейс, API и синхронизация Яндекс Музыки ещё не реализованы.
-- Текущая SQLite-схема является основой для миграции в новую модель, а не финальной схемой продукта.
+- Only strict MusicBrainz matches are accepted automatically.
+- Records with incomplete tags require manual review.
+- Similar versions and collisions remain in the review queue.
+- New cover art is not downloaded from the internet yet.
+- The web interface, full domain API and UI-driven Yandex Music synchronization are not implemented yet.
+- The playlist monitor is currently a standalone worker CLI and is not yet scheduled as a service in the `media` Compose project.
+- The backend foundation has typed health, meta and artists skeleton endpoints only; commands, review, quality and sync APIs are future work.
+- Background jobs, leases, idempotency persistence and audit tables from the target API contract are not implemented yet.
+- The current SQLite schema is a foundation for migration to the new model, not the final product schema.
 
-## Ближайшая цель
+## Immediate goal
 
-Подготовить репозиторий, архитектурную основу и GitHub Project. Реализация продукта начинается после этапа основания.
+Continue the v0.1 foundation: frontend skeleton, runtime integration in the existing `media` Compose project, CI hardening and security checks. Catalog schema v2 and full product implementation follow after the foundation tasks.

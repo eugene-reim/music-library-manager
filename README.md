@@ -1,70 +1,86 @@
 # Music Library Manager
 
-Локальный сервис-помощник для домашней музыкальной библиотеки: каталогизация, проверка метаданных, контроль качества, синхронизация избранного Яндекс Музыки и веб-интерфейс.
+A local assistant service for a home music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-Статус: этап основания. В репозитории находится выделенный исходный код текущего worker каталога и документация будущего продукта. Веб-интерфейс и новая архитектура ещё не реализованы.
+Status: foundation stage. The repository contains the current catalog worker, the standalone Yandex Music playlist monitor, the initial `backend` package with FastAPI/SQLAlchemy/Alembic skeleton, and documentation for the target product. The web interface and full target API are not implemented yet.
 
-## Что должен делать продукт
+## What the product should do
 
-- Принимать новые файлы через `Music/inbox`.
-- Проверять аудио, метаданные, версию записи и дубликаты.
-- Раскладывать подтверждённую музыку в `Music/library` по релизам и годам.
-- Хранить артистов, произведения, записи, версии, релизы, файлы, источники и историю импорта.
-- Показывать очередь спорных импортов и давать подтверждать, отклонять и повторно обрабатывать записи через веб-интерфейс.
-- Сравнивать локальную библиотеку с избранным Яндекс Музыки и синхронизировать отсутствующие треки разрешённым способом.
-- Показывать Lossy-записи, которые можно улучшить до Lossless, со ссылками на источник.
-- Отображать карточки и графики состояния библиотеки.
-- Не удалять локальные файлы при удалении трека из избранного.
-- Сохранять уникальные версии и одну физическую копию записи.
+- Accept new files through `Music/inbox`.
+- Validate audio, metadata, recording versions and duplicates.
+- Organize confirmed music in `Music/library` by release and year.
+- Store artists, works, recordings, versions, releases, files, sources and import history.
+- Show a queue of questionable imports and let users approve, reject and reprocess records in the web interface.
+- Compare the local library with Yandex Music favorites and synchronize missing tracks through permitted methods.
+- Show Lossy recordings that can be upgraded to Lossless, with source links.
+- Display library cards and charts.
+- Never delete local files when a track is removed from favorites.
+- Preserve unique versions and one physical copy of a recording.
 
-## Архитектура
+## Architecture
 
-Планируемая основа:
+Planned foundation:
 
-- Python worker и API.
-- Отдельная база каталога SQLite в WAL-режиме.
-- FastAPI для API и отдачи собранного фронтенда.
-- React, TypeScript и Vite для веб-интерфейса.
-- Один Docker-образ с разными entrypoint для web/API и worker.
-- Развёртывание в существующем Compose-проекте `media`, без нового независимого стека.
-- Собственная минимальная реализация клиента Яндекс Музыки без зависимости от стороннего загрузчика.
+- Python worker and API.
+- A separate catalog SQLite database in WAL mode.
+- FastAPI for the API and serving the built frontend.
+- React, TypeScript and Vite for the web interface.
+- One Docker image with different entrypoints for web/API and worker.
+- Deployment in the existing `media` Compose project, without a new independent stack.
+- A minimal in-house Yandex Music client without a third-party downloader dependency.
 
-Подробнее: [docs/architecture.md](docs/architecture.md) и [docs/decisions/0001-technology-baseline.md](docs/decisions/0001-technology-baseline.md).
+Details: [docs/architecture.md](docs/architecture.md), [docs/api-contracts.md](docs/api-contracts.md), [ADR 0001](docs/decisions/0001-technology-baseline.md) and [ADR 0002](docs/decisions/0002-api-boundaries-and-data-flow.md).
 
-## Структура репозитория
+## Repository layout
 
 ```text
-worker/    текущий worker каталогизации и его тесты
-tools/     операционные скрипты массового импорта
-docs/      видение, архитектура, модель данных и рабочий процесс
+backend/   FastAPI, settings, SQLAlchemy/Alembic baseline and backend tests
+worker/    current catalog worker, playlist monitor and their tests
+tools/     operational bulk import scripts
+docs/      vision, architecture, data model and workflow
 ```
 
-## Безопасность и данные
+## Security and data
 
-В репозиторий не попадают музыка, SQLite-базы, резервные копии, токены, cookies, журналы и пользовательские отчёты. Runtime-данные остаются вне git.
+Music, SQLite databases, backups, tokens, cookies, logs and user reports must not enter the repository. Runtime data stays outside git.
 
-Правила: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
+Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 
 ## GitHub workflow
 
 - [GitHub Project: Music Library Manager - Development](https://github.com/users/eugene-reim/projects/5)
 - [GitHub Issues](https://github.com/eugene-reim/music-library-manager/issues)
-- [Правила работы с доской](docs/github-workflow.md)
+- [Board workflow rules](docs/github-workflow.md)
 
-## Документация
+## Documentation
 
 - [docs/vision.md](docs/vision.md)
 - [docs/architecture.md](docs/architecture.md)
+- [docs/api-contracts.md](docs/api-contracts.md)
 - [docs/domain-model.md](docs/domain-model.md)
 - [docs/current-state.md](docs/current-state.md)
 - [docs/github-workflow.md](docs/github-workflow.md)
+- [docs/yandex-playlist-monitor.md](docs/yandex-playlist-monitor.md)
+- [backend/README.md](backend/README.md)
+- [ADR 0001: technology baseline](docs/decisions/0001-technology-baseline.md)
+- [ADR 0002: API boundaries, background jobs and data ownership](docs/decisions/0002-api-boundaries-and-data-flow.md)
 
-## Разработка
+## Development
 
-Текущий worker имеет собственные инструкции в [worker/README.md](worker/README.md). Запуск тестов из корня репозитория после установки Python-зависимостей:
+The current worker has its own instructions in [worker/README.md](worker/README.md). Run worker tests from the repository root:
 
 ```sh
 python3 -m unittest discover -s worker -p 'test_*.py'
 ```
 
-Полная архитектура приложения и команды запуска появятся на следующих этапах.
+Backend development setup, environment variables, migrations and tests are documented in [backend/README.md](backend/README.md):
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m pytest tests/backend
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic upgrade head
+```
+
+Full web interface and target deployment instructions will appear in later stages.

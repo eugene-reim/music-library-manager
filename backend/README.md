@@ -27,11 +27,11 @@ The database parent directory is created automatically. Tokens and other secrets
 
 ## Database migrations
 
-Run Alembic from the repository root:
+Run Alembic from the repository root, setting a host database path when outside the container:
 
 ```sh
-alembic upgrade head
-alembic downgrade -1
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic upgrade head
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 alembic downgrade -1
 ```
 
 `alembic.ini` uses the `backend/migrations` directory and leaves `sqlalchemy.url` empty by default. Target selection precedence is:
@@ -43,8 +43,11 @@ The initial migration adopts an existing compatible `artists` table from the cur
 
 ## Running the API
 
+For host runs set a writable local database path, for example `/tmp/mlm/catalog.sqlite3`:
+
 ```sh
-uvicorn backend.main:create_app --factory --host 127.0.0.1 --port 8000
+MLM_DATABASE_PATH=/tmp/mlm/catalog.sqlite3 \
+  uvicorn backend.main:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
 Available skeleton endpoints under `/api/v1`:

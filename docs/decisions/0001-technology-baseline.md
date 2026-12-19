@@ -1,27 +1,27 @@
-# ADR 0001: технологическая основа
+# ADR 0001: Technology Baseline
 
-## Статус
+## Status
 
-Принято для этапа основания.
+Accepted for the foundation stage.
 
-## Контекст
+## Context
 
-Нужен современный локальный сервис для домашней музыкальной библиотеки: каталогизация, проверка метаданных, веб-интерфейс, очередь улучшения качества и синхронизация Яндекс Музыки. Уже существует Python worker на Beets и SQLite, работающий в Compose-проекте `media`.
+A modern local service is needed for a home music library: cataloging, metadata validation, a web interface, a quality upgrade queue and Yandex Music synchronization. A Python worker based on Beets and SQLite already exists and runs in the `media` Compose project.
 
-## Решение
+## Decision
 
 - Backend: Python 3.12, FastAPI, Pydantic, SQLAlchemy 2, Alembic, SQLite WAL.
-- Worker: Python, существующий каталог и Beets как инструмент тегирования и перемещения файлов.
+- Worker: Python, the existing catalog pipeline and Beets as a tagging and file movement tool.
 - Frontend: React, TypeScript, Vite, TanStack Query, Tailwind CSS, shadcn/ui, Recharts.
-- Упаковка: один Docker-образ с entrypoint для web/API и worker.
-- Развёртывание: сервисы подключаются в существующий Compose-проект `media`, без нового независимого стека.
-- Яндекс Музыка: собственная минимальная реализация требуемых API-операций, без зависимости от `yandex-music-downloader`.
-- Секреты: только внешние env/secret-файлы.
+- Packaging: one Docker image with entrypoints for web/API and worker.
+- Deployment: services join the existing `media` Compose project, with no new independent stack.
+- Yandex Music: a minimal in-house implementation of the required API operations, without dependency on `yandex-music-downloader`.
+- Secrets: external env or secret files only.
 
-## Последствия
+## Consequences
 
-- Веб-интерфейс и API используют одну базу каталога.
-- Тяжёлые задачи не блокируют HTTP-ответы.
-- Миграции схемы обязательны.
-- Возможна постепенная миграция текущей SQLite-базы без потери истории.
-- Изменения базового стека оформляются новым ADR.
+- The web interface and API share one catalog database.
+- Heavy tasks do not block HTTP responses.
+- Schema migrations are mandatory.
+- Gradual migration of the current SQLite database is possible without losing history.
+- Changes to the baseline stack require a new ADR.
