@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from catalog_core import (
     CatalogDB,
-    artist_set,
     classify_version,
     compare_fingerprints,
     fingerprint_from_raw,

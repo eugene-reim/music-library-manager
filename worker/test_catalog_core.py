@@ -1,10 +1,8 @@
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
-
 from catalog_core import (
     CatalogDB,
     classify_version,

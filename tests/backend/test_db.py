@@ -113,7 +113,9 @@ def test_get_db_yields_and_closes_session():
             self.closed = True
 
     session = FakeSession()
-    session_factory = lambda: session
+
+    def session_factory():
+        return session
     request = Request({
         "type": "http",
         "method": "GET",

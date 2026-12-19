@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import Settings
 from backend.main import create_app
-from backend.models import Base, Artist
+from backend.models import Artist, Base
 
 
 def make_settings(tmp_path, **overrides):

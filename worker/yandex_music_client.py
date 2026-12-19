@@ -13,7 +13,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-
 OAUTH_BASE_URL = "https://oauth.yandex.ru"
 MUSIC_BASE_URL = "https://api.music.yandex.net"
 USER_AGENT = "Yandex-Music-API"
