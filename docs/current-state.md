@@ -23,6 +23,7 @@
 - Duplicate detection service: configurable Chromaprint thresholds and offset search, exact/acoustic/similar-version policies, persistent `duplicate_checks` results via Alembic revision `0003_duplicate_checks`, and `--recompute-duplicates` for existing active records.
 - Quality passport and upgrade queue: validated ranks for 24-bit/16-bit Lossless and 320/lower Lossy, Lossy import candidates with linked sources, idempotent `--scan-quality`, explicit replacement preserving recording/version/history with `import_history` audit, and no transcoding or metadata inflation paths.
 - Import review workflow API and worker: Alembic revision `0004_review_workflow` adds jobs/attempts/events/idempotency/audit tables; `/api/v1/reviews` list/detail/approve/reject/requeue with idempotency keys, If-Match revisions and problem+json errors; `worker/review_worker.py` atomically claims jobs, safely moves quarantine files to inbox, enforces stale/duplicate conflict handling and writes audit/history events.
+- Worker job runtime and health: Alembic revision `0005_worker_runtime` adds `worker_heartbeats`, the unique active ingest snapshot index and duplicate active legacy ingest cancellation while raising worker schema to v6; `worker/job_runtime.py` provides shared atomic claims, leases, per-attempt history, retry policies with exponential backoff/jitter and `Retry-After` (maximum 86400 seconds), startup recovery and periodic expired lease recovery; `worker/watch_inbox.py` enqueues stable inbox files as `ingest.process` jobs, records ingest move intents with rollback/reconciliation, keeps files in `inbox` on MusicBrainz 429/5xx/timeout retry, runs heartbeat thread/lock/signal handling and dispatches `review.apply` jobs; `GET /api/v1/health` reports worker `ready`/`busy`/`stale`/`offline`, current job and last successful job fields; see [job-runtime.md](job-runtime.md).
 - Library path and tag contract: `worker/library_contract.py` defines album, compilation and singleton paths with sanitization and replacement stability; `worker/tag_writer.py` covers MP3/FLAC/M4A/OGG/Opus with compilation flag, stale/zero cleanup and cover preservation; `worker/library_import.py` replaces Beets with tag-before-move, no-overwrite library imports.
 
 ## Where runtime data lives
@@ -44,8 +45,8 @@ The repository contains only source code, tests and documentation. At repository
 - New cover art is not downloaded from the internet yet.
 - The web interface has its SvelteKit foundation and navigation shell; full library, review, quality and Yandex screens are not implemented yet.
 - The playlist monitor is currently a standalone worker CLI and is not yet scheduled as a service in the `media` Compose project.
-- The backend foundation has typed health, meta and artists skeleton endpoints only; commands, review, quality and sync APIs are future work.
-- Background jobs, leases, idempotency persistence and audit tables from the target API contract are not implemented yet.
+- The backend implements health, meta, artists and review endpoints; full library, quality and sync APIs are future work.
+- The job runtime supports `review.apply` and `ingest.process` only; full `/api/v1/jobs` list/detail and manual retry endpoints, `quality.apply`, `quality.scan` and Yandex sync job handlers are future work. The worker runs as a single process under `catalog-worker.lock`.
 - The current SQLite schema is a foundation for migration to the new model, not the final product schema.
 
 ## Immediate goal

@@ -1,25 +1,44 @@
-# music-catalog
+# Worker
 
-The service belongs to the existing Compose project `media` at `/opt/docker/media/compose.yml`. No separate Compose stack is created.
+The worker package runs the catalog inbox pipeline, the persisted job runtime and the review job handler. The product worker runs as `music-library-worker` in the existing Compose project `media` under the `mlm-worker` profile. No separate Compose stack is created. The older `music-catalog` service remains the live production writer until an approved cutover; the new worker must not run on the same volumes at the same time.
 
 ## Pipeline
 
-1. `inbox` waits for a file to stabilize.
-2. FFprobe and full FFmpeg decoding with `-xerror` validate the file.
-3. `fpcalc` creates Chromaprint, and SHA256 identifies the exact file.
-4. The classifier detects the version: original, remix, acoustic, slowed, sped_up, live, radio_edit, extended, remaster and other flags.
-5. Exact and acoustic duplicates are checked.
-6. MusicBrainz searches for an exact match by title, artist and duration. Ambiguity, no match or a similar version sends the file to review.
-7. Tags are written through Mutagen: artist, title, album, album artist, numbers, date, compilation and MusicBrainz IDs.
-8. An exact match is moved into `library` through the in-house safe importer without overwriting existing files.
-9. The file, recording, artists, version, release, quality and history are stored in the separate catalog database.
+1. A producer writes a complete file atomically into `inbox`.
+2. The watcher detects a stabilized file and enqueues an idempotent `ingest.process` snapshot job (`inbox/<relative_path>|<size>|<mtime_ns>`).
+3. The main loop claims the job atomically with a lease under `BEGIN IMMEDIATE`.
+4. FFprobe and full FFmpeg decoding with `-xerror` validate the file.
+5. `fpcalc` creates Chromaprint, and SHA256 identifies the exact file.
+6. The classifier detects the version: original, remix, acoustic, slowed, sped_up, live, radio_edit, extended, remaster and other flags.
+7. Exact and acoustic duplicates are checked.
+8. MusicBrainz searches for an exact match by title, artist and duration. Ambiguity, no match or a similar version sends the file to review.
+9. MusicBrainz 429/5xx responses and timeouts are persisted as retryable `upstream_unavailable`; the file stays in `inbox` and the job retries with backoff and optional `Retry-After`. No hidden in-process retry loop is used.
+10. Every physical move to `library` or `quarantine` is preceded by a durable move intent that is reconciled after crashes or lease expiry before another attempt.
+11. Tags are written through Mutagen: artist, title, album, album artist, numbers, date, compilation and MusicBrainz IDs.
+12. An exact match is moved into `library` through the in-house safe no-overwrite importer.
+13. The file, recording, artists, version, release, quality and history are stored in the separate catalog database, then the job is marked succeeded. Expected quarantine outcomes are successful job completions.
+
+## Job runtime and heartbeat
+
+`worker/job_runtime.py` is the shared persisted runtime for `ingest.process` and `review.apply` jobs; `worker/review_worker.py` uses it for review commands. The main loop dispatches both types.
+
+- Statuses: `queued`, `running`, `succeeded`, `failed_retryable`, `failed_terminal`, `cancelled`.
+- Retry policies: `ingest.process` maximum 5 attempts, base 30 seconds, max 3600 seconds; `review.apply` maximum 3 attempts, base 5 seconds, max 300 seconds.
+- Backoff is exponential with bounded jitter. A valid positive `Retry-After` (seconds or HTTP date) replaces the delay and is capped at 86400 seconds.
+- Environment variables: `MUSIC_WORKER_ID` (default `worker-1`), `MUSIC_JOB_LEASE_SECONDS` (default 900), `MUSIC_WORKER_HEARTBEAT_SECONDS` (default 10), `MUSIC_INGEST_MAX_ATTEMPTS` (default 5) and `MUSIC_REVIEW_MAX_ATTEMPTS` (default 3).
+- Startup under `catalog-worker.lock` immediately interrupts all `running` jobs left by a previous process and reconciles ingest and review move intents before claiming new work. Periodic loop recovery handles only expired leases.
+- `HeartbeatThread` refreshes `worker_heartbeats` every `MUSIC_WORKER_HEARTBEAT_SECONDS` and extends the active job lease. SIGTERM/SIGINT stop the thread and mark the row `stopped`. `GET /api/v1/health` exposes `worker.status` as `ready`, `busy`, `stale` or `offline` plus current and last successful job fields; `MLM_WORKER_STALE_SECONDS` (default 300) sets the stale threshold.
+- Full contract: [job-runtime.md](../docs/job-runtime.md).
+
+The worker process holds `/config/catalog-worker.lock` (or `$MUSIC_CONFIG_DIR/catalog-worker.lock`). The `--recompute-duplicates` and `--scan-quality` commands also acquire the same non-blocking lock and exit `1` if another worker is running.
 
 ## Locations
 
-- Compose service: `music-catalog` in the `media` project.
-- Catalog database: `/home/eugene/Music/database/catalog.sqlite3`.
-- Scripts: `/opt/docker/media/music-catalog/scripts/`.
-- Music volumes: only `inbox`, `library`, `quarantine` and `database`.
+- Compose service: `music-library-worker` under profile `mlm-worker` in the `media` project. The legacy service is `music-catalog`.
+- Entrypoint: `/usr/local/bin/mlm-worker` runs `python3 /app/worker/watch_inbox.py`.
+- Database directory: `/music/database` (`MUSIC_DATABASE_DIR`), catalog file `catalog.sqlite3`.
+- Music volumes: `inbox`, `library`, `quarantine`; configuration lock directory: `/config`.
+- Legacy host paths of the running old service: `/home/eugene/Music/database/catalog.sqlite3` and `/opt/docker/media/music-catalog/scripts/`; the new container uses the mounted `/music/...` paths above.
 
 ## Main catalog tables
 
@@ -32,60 +51,65 @@ The service belongs to the existing Compose project `media` at `/opt/docker/medi
 - `quality_upgrades`: queue of Lossy recording upgrades.
 - `review_queue`: records requiring review.
 - `import_history`: operation history.
+- Operational job tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events` and `worker_heartbeats`. Worker schema version is 6; Alembic revision `0005_worker_runtime` adds heartbeats and the active ingest snapshot index.
 
 ## Commands
 
 ```sh
-docker compose -f /opt/docker/media/compose.yml ps music-catalog
-docker logs --tail 50 music-catalog
-docker compose -f /opt/docker/media/compose.yml restart music-catalog
-docker exec music-catalog /lsiopy/bin/python3 /scripts/watch_inbox.py --list-review
+docker compose -f /opt/docker/media/compose.yml --profile mlm-worker ps music-library-worker
+docker logs --tail 50 music-library-worker
+docker compose -f /opt/docker/media/compose.yml --profile mlm-worker restart music-library-worker
+docker exec music-library-worker python3 /app/worker/watch_inbox.py --list-review
+docker exec music-library-worker python3 /app/worker/catalog_admin.py list
 ```
 
-Check the catalog database:
+Check the catalog database after stopping or while WAL readers are acceptable:
 
 ```sh
-sqlite3 -readonly /home/eugene/Music/database/catalog.sqlite3 \
+sqlite3 -readonly /music/database/catalog.sqlite3 \
   "SELECT r.title, r.version_type, r.musicbrainz_id, f.path, f.quality_label
    FROM files f JOIN recordings r ON r.id=f.recording_id;"
 ```
 
 ## Manual review
 
+The review API accepts `approve`, `reject` and `requeue` commands with `Idempotency-Key` and `If-Match`, stores a `review.apply` job and the worker applies it through the shared job runtime.
+
 ```sh
-docker exec music-catalog /lsiopy/bin/python3 /scripts/catalog_admin.py list
-docker exec music-catalog /lsiopy/bin/python3 /scripts/catalog_admin.py show 1
-docker exec music-catalog /lsiopy/bin/python3 /scripts/catalog_admin.py approve 1 \
+docker exec music-library-worker python3 /app/worker/catalog_admin.py approve 1 \
   --artist "Artist" --title "Title"
-docker exec music-catalog /lsiopy/bin/python3 /scripts/catalog_admin.py reject 1 \
+docker exec music-library-worker python3 /app/worker/catalog_admin.py reject 1 \
   --note "duplicate or unwanted version"
-docker exec music-catalog /lsiopy/bin/python3 /scripts/catalog_admin.py requeue 1
+docker exec music-library-worker python3 /app/worker/catalog_admin.py requeue 1
 ```
 
-`approve` stores manual metadata in `manual_overrides`, returns the file from quarantine to `inbox`, and the watcher imports it without querying MusicBrainz. `reject` does not delete the file; it only closes the queue record. `requeue` returns the record to automatic processing without manual metadata.
+`approve` stores manual metadata in `manual_overrides`, returns the file from quarantine to `inbox`, and the next ingest job imports it without querying MusicBrainz. `reject` does not delete the file; it only closes the queue record. `requeue` returns the record to automatic processing without manual metadata. The API/worker path processes review commands as jobs with retries and move-intent reconciliation; `catalog_admin.py` remains a direct administrative tool and is not the persisted review job path.
 
 For releases, the path is `<albumartist>/<year> - <album>/<track> <title>` so tracks from one album land in one folder even when imported one by one. Compilations use `Compilations/<year> - <album>/<track> <title>`. A track without a release is imported as a single in `<artist>/<title>`. See [library-contract.md](../docs/library-contract.md) for the full path and tag rules.
 
 ## Quarantine reasons
 
-- `decode_failed`, `fingerprint_failed`, `missing_metadata`;
+- `decode_failed`, `fingerprint_failed`, `missing_metadata`, `read_failed`;
 - `duplicate_exact`, `duplicate_acoustic`;
 - `review_similar_version`, `review_possible_duplicate`, `review_version_collision`;
 - `metadata_review`, `import_failed`, `internal_error`.
 
-All questionable files remain in `quarantine/<reason>/` with a `.reason.json` file and a `review_queue` record.
+All questionable files remain in `quarantine/<reason>/` with a `.reason.json` file and a `review_queue` record. A task-killing technical failure leaves the source in `inbox` when a retryable job fails and does not automatically delete or quarantine the file when attempts are exhausted.
 
 ## Current limitations
 
 - Only an unambiguous exact MusicBrainz match is accepted automatically.
 - Compilation releases are not selected as the primary album; such a track is imported as a single.
 - Cover art is not downloaded automatically yet.
-- There is no dedicated web review interface; `catalog_admin.py` and the `review_queue` table are used.
+- The dedicated web review interface is not implemented yet; the review API, `catalog_admin.py` and the `review_queue` table are available.
+- Job handlers exist only for `ingest.process` and `review.apply`; manual retry API and jobs list endpoints are future work.
 - Existing `library` files are indexed on first launch without MusicBrainz requests.
 
 ## Rollback
 
-Backups of Compose and the previous service version:
+Backups of Compose and the previous service version before an approved host change:
 
 - `/opt/docker/media/compose.yml.bak-20261219-music-catalog-v1`
 - `/opt/docker/media/music-catalog.backup-v1-20261219/`
+
+Rollback must stop the new worker before restoring the old configuration and never run both workers at once. See [deployment.md](../docs/deployment.md).

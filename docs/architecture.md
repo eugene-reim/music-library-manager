@@ -27,7 +27,7 @@ inbox
 
 Questionable records, damaged files and duplicates go to `quarantine` and `review_queue`. The current worker remains the sole owner of runtime volumes and the database until a separately approved transition to the new architecture.
 
-The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`) and the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI health/meta/artists skeleton). These pieces are transitional: full API implementation, background job orchestration, web UI and Compose service wiring are still future work.
+The repository also contains foundation pieces already merged on `main`: the standalone Yandex Music playlist monitor CLI (OAuth Device Flow, snapshot diffs, one-way acquisition into `inbox`), the initial `backend` package (Pydantic settings, SQLite WAL engine helpers, SQLAlchemy/Alembic baseline and typed FastAPI endpoints) and the worker job runtime that persists `ingest.process` and `review.apply` jobs with leases, retries, move-intent reconciliation and heartbeats. Full product API, additional job types, web UI and Compose service wiring are still future work.
 
 ## Target components
 
@@ -89,15 +89,15 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 - Python 3.12, the existing audio pipeline, an in-house library path contract and safe importer, Mutagen for tags, FFprobe, FFmpeg with `-xerror`, SHA256 and Chromaprint through `fpcalc`.
 - Sole writer of the domain catalog and `inbox`, `library`, `quarantine` volumes.
-- Claims jobs from SQLite atomically with a lease, executes them idempotently and records results in the catalog, history and audit.
+- Claims jobs from SQLite atomically with a lease, executes them idempotently and records results in the catalog, history and audit. The same persisted runtime retries transient MusicBrainz and apply failures with exponential backoff and `Retry-After`, reconciles move intents after crashes or lease expiry, and publishes a heartbeat and last successful job through `worker_heartbeats`.
 - Calls MusicBrainz and Yandex Music adapters only from the worker process.
-- Provides reliable file processing, crash recovery, quarantine and preservation of unique versions.
+- Provides reliable file processing, crash recovery, quarantine and preservation of unique versions. Job statuses, retry policy, move-intent rollback and health fields are documented in [job-runtime.md](job-runtime.md).
 
 ### SQLite catalog and operational state
 
 - One SQLite file in WAL mode on the `database` volume, with Alembic migrations.
 - Domain tables: `artists`, `works`, `recordings`, `recording_artists`, `releases`, `release_tracks`, `files`, `sources`, `quality_upgrades`, `review_queue`, `import_history`, `manual_overrides`.
-- Operational tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events`, `sync_run`, `sync_item`.
+- Operational tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events`, `worker_heartbeats`, `sync_run`, `sync_item`.
 - Domain tables are owned by worker for writing. Web/API reads them and creates only commands, idempotency keys and audit records.
 - `audit_events` is append-only and is not modified through the API.
 - Transactions are short; external calls and file operations do not hold the SQLite lock.
@@ -125,21 +125,22 @@ The repository also contains foundation pieces already merged on `main`: the sta
 ### Import from inbox
 
 1. A producer places a complete file in `inbox`.
-2. Worker detects file stabilization and creates/runs `ingest.process`.
+2. Worker detects file stabilization and enqueues an idempotent `ingest.process` job for the file snapshot `inbox/<relative_path>|<size>|<mtime_ns>`; the main loop claims it atomically with a lease.
 3. FFprobe and full decoding validate the file, then SHA256 and Chromaprint are calculated.
 4. The classifier identifies the version and flags: original, remix, acoustic, remaster, instrumental, live, radio edit, extended, slowed, sped-up and others.
 5. Exact duplicates are checked by SHA256, and acoustic duplicates by Chromaprint and version.
-6. MusicBrainz searches for an exact match; ambiguity, no match, a similar version or a version collision sends the record to `quarantine` and `review_queue`.
-7. An exact match gets tags through Mutagen and is safely moved into `library` under the canonical path contract without overwriting existing files.
-8. Worker updates the domain catalog, history, sources, quality and audit in short transactions.
+6. MusicBrainz searches for an exact match; ambiguity, no match, a similar version or a version collision sends the record to `quarantine` and `review_queue`. Transient MusicBrainz 429/5xx or timeout errors leave the file in `inbox` and schedule a persisted retry with backoff and optional `Retry-After`.
+7. An exact match gets tags through Mutagen and is safely moved into `library` under the canonical path contract without overwriting existing files. Every file move is preceded by a durable move intent that is reconciled after a crash before retry.
+8. Worker updates the domain catalog, history, sources, quality and audit in short transactions, then finishes the job and updates the heartbeat last-success fields. Expected quarantine outcomes are successful job completions.
 
 ### Review decision
 
 1. Web/API receives `approve`, `reject` or `requeue` with `Idempotency-Key` and `If-Match`.
 2. The `review.apply` job, idempotency key and audit record are created in one transaction.
-3. Worker verifies the current status and `revision`, applies the decision and updates the catalog/history.
+3. Worker claims the job atomically with a lease, verifies the current status and `revision`, applies the decision and updates the catalog/history through the shared retry runtime.
 4. `approve` and `requeue` move the file from `quarantine` to `inbox` and enqueue `ingest.process`. `reject` closes the record without deleting the file.
-5. Retrying a job after a failure does not duplicate the move or history.
+5. Transient apply, move or reconciliation failures retry with backoff up to the review attempt limit; stale or conflicting commands fail terminally.
+6. Retrying a job after a failure does not duplicate the move or history; interrupted move intents are reconciled on startup or when due before another attempt runs.
 
 ### Quality and upgrades
 

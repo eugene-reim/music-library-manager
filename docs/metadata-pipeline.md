@@ -48,10 +48,12 @@ No schema change was required; decisions are stored in existing fields:
 - manual override: `manual_override_decision` with `manual_override` reason and override values in `import_history.note`, confidence `manual_review`;
 - version collision and import failure details also carry the decision.
 
-MusicBrainz unavailability keeps the existing retry behavior: the file stays in `inbox` and is retried later without losing data. Duplicate checks, exact/acoustic duplicate protection and manual override handling remain unchanged.
+MusicBrainz unavailability no longer uses hidden in-process retry sleeps. HTTP `429`, `500`, `502`, `503` and `504` responses and network or timeout errors raise `MusicBrainzUnavailable`; the ingest job records a retryable `upstream_unavailable` failure with optional parsed `Retry-After` (capped at 86400 seconds), persists `failed_retryable` and a future `next_run_at`, and leaves the file untouched in `inbox` without writing catalog, review or history rows. The retry state survives worker restart and the same file is processed once when MusicBrainz recovers. If attempts are exhausted the job becomes `failed_terminal`; the file stays in `inbox` and is not deleted or quarantined automatically. HTTP `400` keeps the existing empty-result behavior. Duplicate checks, exact/acoustic duplicate protection and manual override handling remain unchanged. See [job-runtime.md](job-runtime.md) for retry policy and lease rules.
 
 ## Tests
 
 `worker/test_metadata_pipeline.py` covers validation commands, decode failure, tag/filename extraction, exact/ambiguous/no-candidate decisions, duration/version/album/tag conflicts, qualifier matching, UTC timestamps and manual override decisions.
 
 `worker/test_watch_inbox_metadata.py` covers the full `process_file` review path, version-conflict review, matched import history/decision content and manual override decision storage without network or real audio tools.
+
+`worker/test_musicbrainz_retry.py` covers HTTP 429/5xx, `Retry-After` header and HTTP-date parsing, timeouts and retryable job scheduling with the source file staying in `inbox`.
