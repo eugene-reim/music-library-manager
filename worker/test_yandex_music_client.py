@@ -9,17 +9,26 @@ import urllib.request
 from pathlib import Path
 
 from yandex_music_client import (
+    MAX_RETRY_AFTER,
+    AccountStatus,
+    Album,
+    DeviceCode,
     HttpResponse,
     Token,
+    Track,
     YandexAuthError,
     YandexMusicClient,
+    YandexMusicError,
     YandexOAuthClient,
     YandexProtocolError,
     YandexRateLimitError,
     YandexRestrictedError,
     YandexUnavailableError,
     _SafeRedirectHandler,
+    load_token,
     load_token_file,
+    mask_secret,
+    redact_secrets,
     save_token_file,
 )
 
@@ -118,6 +127,76 @@ class TokenFileTests(unittest.TestCase):
             save_token_file(path, Token(access_token="secret-value"))
             self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(path.parent.parent.stat().st_mode), 0o700)
+
+    def test_load_token_prefers_explicit_file_then_env_file_then_env_access_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            explicit = Path(tmp) / "explicit.json"
+            env_file = Path(tmp) / "env.json"
+            save_token_file(explicit, Token(access_token="explicit-secret"))
+            save_token_file(env_file, Token(access_token="env-file-secret"))
+            env = {
+                "YANDEX_MUSIC_TOKEN_FILE": str(env_file),
+                "YANDEX_MUSIC_ACCESS_TOKEN": "direct-secret",
+            }
+            self.assertEqual(load_token(explicit, env=env).access_token, "explicit-secret")
+            self.assertEqual(load_token(env=env).access_token, "env-file-secret")
+            direct = load_token(env={"YANDEX_MUSIC_ACCESS_TOKEN": "  direct-secret  "})
+            self.assertEqual(direct.access_token, "direct-secret")
+            self.assertIsNone(direct.refresh_token)
+            self.assertIsNone(direct.expires_in)
+
+    def test_load_token_rejects_missing_empty_and_whitespace_sources_without_echoing_values(self):
+        with self.assertRaises(YandexAuthError) as missing:
+            load_token(env={})
+        self.assertNotIn("secret", str(missing.exception))
+        with self.assertRaises(YandexAuthError):
+            load_token(env={"YANDEX_MUSIC_ACCESS_TOKEN": "   "})
+        with self.assertRaises(YandexAuthError):
+            load_token(env={"YANDEX_MUSIC_TOKEN_FILE": "   "})
+        with self.assertRaises(YandexAuthError) as missing_file:
+            load_token(env={"YANDEX_MUSIC_TOKEN_FILE": "/tmp/does-not-exist-yandex.json"})
+        self.assertNotIn("secret", str(missing_file.exception))
+
+    def test_token_expiry_properties_and_expired_check(self):
+        token = Token(access_token="secret", expires_in=60, obtained_at=100.0)
+        self.assertEqual(token.expires_at, 160.0)
+        self.assertFalse(token.is_expired(now=159.0))
+        self.assertTrue(token.is_expired(now=160.0))
+        self.assertIsNone(Token(access_token="secret", obtained_at=100.0).expires_at)
+        self.assertFalse(Token(access_token="secret", obtained_at=100.0).is_expired(now=1000.0))
+        self.assertIsNone(Token(access_token="secret", expires_in=0, obtained_at=100.0).expires_at)
+
+    def test_reprs_and_redaction_never_expose_fake_secrets(self):
+        token = Token(access_token="access-secret", refresh_token="refresh-secret")
+        client = YandexMusicClient(FakeTransport([]), token)
+        oauth = YandexOAuthClient(
+            FakeTransport([]),
+            client_id="test-client",
+            client_secret="client-secret-value",
+        )
+        device = DeviceCode(
+            device_code="device-secret-code",
+            user_code="ABCD-EFGH",
+            verification_url="https://oauth.yandex.ru/device",
+            expires_in=600,
+            interval=5,
+        )
+        for value in (repr(token), repr(device)):
+            self.assertNotIn("secret", value)
+        for value in (repr(client), repr(oauth)):
+            for secret in ("access-secret", "refresh-secret", "client-secret-value", "token"):
+                self.assertNotIn(secret, value.replace("token='***'", ""))
+        self.assertIn("***", repr(client))
+        self.assertIn("client_secret='***'", repr(oauth))
+        self.assertEqual(mask_secret("secret-value"), "***")
+        self.assertEqual(mask_secret(""), "")
+        self.assertEqual(mask_secret(None), "")
+        text = redact_secrets(
+            "failed secret and longer-secret plus secret",
+            ["secret", "longer-secret"],
+        )
+        self.assertNotIn("secret", text)
+        self.assertEqual(text, "failed *** and *** plus ***")
 
 
 class OAuthDeviceFlowTests(unittest.TestCase):
@@ -229,6 +308,479 @@ class OAuthDeviceFlowTests(unittest.TestCase):
         self.assertEqual(self.clock.sleeps, [10, 10])
 
 
+class TypedTrackAlbumTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def client(self, transport, max_retries=0):
+        return YandexMusicClient(
+            transport,
+            "token-secret-value",
+            sleep=self.clock.sleep,
+            max_retries=max_retries,
+            retry_base_seconds=0.5,
+            clock=self.clock.clock,
+        )
+
+    def test_get_tracks_validates_ids_chunks_over_100_preserves_order_and_dedups(self):
+        first_chunk = [
+            {
+                "id": number,
+                "title": f"Track {number}",
+                "artists": [{"name": "Artist"}],
+                "albums": [{"id": number + 1000, "title": "Album"}],
+                "duration_ms": 1000 + number,
+            }
+            for number in range(1, 101)
+        ]
+        transport = FakeTransport([
+            json_response({"result": first_chunk}),
+            json_response({"result": [
+                {
+                    "id": 101,
+                    "title": "Track 101",
+                    "artists": [{"name": "Artist"}],
+                    "albums": [{"id": 1101, "title": "Album"}],
+                    "duration_ms": 1101,
+                }
+            ]}),
+        ])
+        requested = [str(number) for number in range(1, 102)] + ["1"]
+        tracks = self.client(transport).get_tracks(requested)
+
+        self.assertEqual(
+            [track.track_id for track in tracks],
+            [f"{number}:{number + 1000}" for number in range(1, 102)],
+        )
+        self.assertEqual(tracks[0].title, "Track 1")
+        self.assertEqual(tracks[0].artists, ("Artist",))
+        self.assertEqual(tracks[0].album, "Album")
+        self.assertEqual(tracks[0].album_id, "1001")
+        self.assertEqual(tracks[0].duration_ms, 1001)
+        self.assertEqual(tracks[-1].track_id, "101:1101")
+        self.assertEqual(len(transport.requests), 2)
+        self.assertEqual(transport.requests[0]["method"], "POST")
+        self.assertTrue(transport.requests[0]["url"].endswith("/tracks"))
+        self.assertEqual(len([item for item in transport.requests[0]["form"] if item[0] == "track-ids"]), 100)
+        self.assertIn(("track-ids", "101"), transport.requests[1]["form"])
+        for invalid in (
+            [],
+            "101",
+            ["abc"],
+            ["101:201:301"],
+            ["  "],
+            ["101:"],
+            ["١٢٣"],
+            ["123:\x00"],
+            ["123:\x7f"],
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self.client(FakeTransport([])).get_tracks(invalid)
+
+    def test_get_tracks_returns_unavailable_placeholders_for_missing_items_and_uses_canonical_keys(self):
+        transport = FakeTransport([
+            json_response({"result": [
+                {
+                    "id": 101,
+                    "title": "Song",
+                    "artists": [{"name": "Artist"}],
+                    "albums": [
+                        {"id": 201, "title": "Album One"},
+                        {"id": 202, "title": "Other"},
+                    ],
+                    "duration_ms": 123,
+                    "available": True,
+                    "isrc": "ISRC1",
+                },
+            ]}),
+        ])
+        tracks = self.client(transport).get_tracks(["101:202", "999:888", "102"])
+
+        self.assertEqual(transport.requests[0]["form"], [
+            ("track-ids", "101:202"),
+            ("track-ids", "999:888"),
+            ("track-ids", "102"),
+        ])
+        first, missing_composite, missing_numeric = tracks
+        self.assertEqual(first, Track(
+            track_id="101:202",
+            title="Song",
+            artists=("Artist",),
+            album="Other",
+            album_id="202",
+            duration_ms=123,
+            available=True,
+            isrc="ISRC1",
+        ))
+        self.assertEqual(missing_composite.track_id, "999:888")
+        self.assertEqual(missing_composite.title, "")
+        self.assertFalse(missing_composite.available)
+        self.assertEqual(missing_numeric.track_id, "102")
+        self.assertEqual(missing_numeric.title, "")
+        self.assertFalse(missing_numeric.available)
+
+    def test_get_albums_validates_ids_chunks_over_100_preserves_order_and_unavailable_placeholders(self):
+        first_chunk = [
+            {
+                "id": number,
+                "title": f"Album {number}",
+                "artists": [{"name": "Artist"}],
+                "year": 2020,
+                "track_count": 12,
+            }
+            for number in range(1, 101)
+        ]
+        transport = FakeTransport([
+            json_response({"result": first_chunk}),
+            json_response({"result": [
+                {
+                    "id": 101,
+                    "title": "Album 101",
+                    "artists": [{"name": "Artist"}],
+                    "year": 2021,
+                    "track_count": 8,
+                }
+            ]}),
+        ])
+        requested = [str(number) for number in range(1, 102)] + ["1"]
+        albums = self.client(transport).get_albums(requested)
+
+        self.assertEqual([album.album_id for album in albums], [str(number) for number in range(1, 102)])
+        self.assertEqual(albums[0], Album(
+            album_id="1",
+            title="Album 1",
+            artists=("Artist",),
+            year=2020,
+            track_count=12,
+            available=True,
+        ))
+        self.assertEqual(albums[-1].album_id, "101")
+        self.assertEqual(len(transport.requests), 2)
+        self.assertEqual(transport.requests[0]["method"], "POST")
+        self.assertTrue(transport.requests[0]["url"].endswith("/albums"))
+        self.assertEqual(len([item for item in transport.requests[0]["form"] if item[0] == "album-ids"]), 100)
+        self.assertIn(("album-ids", "101"), transport.requests[1]["form"])
+        for invalid in ([], "1", ["0"], ["abc"], ["1:2"], ["  "]):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self.client(FakeTransport([])).get_albums(invalid)
+
+        partial_transport = FakeTransport([
+            json_response({"result": [
+                {
+                    "id": 10,
+                    "title": "Present",
+                    "artists": [{"name": "Artist"}],
+                    "year": 1999,
+                    "track_count": 5,
+                    "available": False,
+                },
+            ]}),
+        ])
+        present, missing = self.client(partial_transport).get_albums(["10", "20"])
+        self.assertEqual(present, Album("10", "Present", ("Artist",), 1999, 5, False))
+        self.assertEqual(missing, Album("20", "", (), None, None, False))
+
+    def test_get_tracks_and_albums_reject_malformed_responses_and_chunk_failure_returns_no_partial_results(self):
+        for method, args, response in (
+            ("get_tracks", (["101"],), json_response({"result": {"tracks": []}})),
+            ("get_tracks", (["101"],), json_response({"result": ["bad"]})),
+            ("get_albums", (["10"],), json_response({"result": {"albums": []}})),
+            ("get_albums", (["10"],), json_response({"result": [{"title": "No Id"}]})),
+        ):
+            with self.subTest(method=method, response=response.body[:30]):
+                transport = FakeTransport([response])
+                with self.assertRaises(YandexProtocolError):
+                    getattr(self.client(transport), method)(*args)
+
+        ids = [str(number) for number in range(1, 102)]
+        for method, payload, second_form_key in (
+            ("get_tracks", {"result": [{"id": number, "title": "T"} for number in range(1, 101)]}, "track-ids"),
+            ("get_albums", {"result": [{"id": number, "title": "A"} for number in range(1, 101)]}, "album-ids"),
+        ):
+            with self.subTest(method=method):
+                transport = FakeTransport([
+                    json_response(payload),
+                    HttpResponse(500, {}, b"{}"),
+                ])
+                with self.assertRaises(YandexUnavailableError):
+                    getattr(self.client(transport, max_retries=0), method)(ids)
+                self.assertEqual(len(transport.requests), 2)
+                self.assertIn((second_form_key, "101"), transport.requests[1]["form"])
+
+    def test_playlist_fetch_keeps_existing_playlist_track_contract_using_shared_normalization(self):
+        transport = FakeTransport([
+            json_response({"result": {
+                "title": "Playlist",
+                "tracks": [
+                    {"id": 101, "album_id": 201},
+                    {"id": 102},
+                ],
+            }}),
+            json_response({"result": [
+                {
+                    "id": 101,
+                    "title": "Song",
+                    "artists": [{"name": "Artist A"}],
+                    "albums": [{"id": 201, "title": "Album One"}],
+                    "duration_ms": 5000,
+                    "isrc": "ISRC101",
+                },
+                {
+                    "id": 102,
+                    "title": "Two",
+                    "artists": [{"name": "Artist B"}],
+                    "albums": [{"id": 202, "title": "Album Two"}],
+                    "duration_ms": 6000,
+                },
+            ]}),
+        ])
+        snapshot = self.client(transport).fetch_playlist("lk.contract")
+
+        self.assertEqual(snapshot.tracks[0].track_id, "101:201")
+        self.assertEqual(snapshot.tracks[0].position, 0)
+        self.assertEqual(snapshot.tracks[0].album, "Album One")
+        self.assertEqual(snapshot.tracks[0].album_id, "201")
+        self.assertEqual(snapshot.tracks[0].isrc, "ISRC101")
+        self.assertEqual(snapshot.tracks[1].track_id, "102:202")
+        self.assertEqual(snapshot.tracks[1].position, 1)
+        self.assertEqual(snapshot.tracks[1].album_id, "202")
+        self.assertEqual(snapshot.tracks[1].artists, ("Artist B",))
+
+    def test_canonical_track_id_derives_composite_from_response_album_when_requested_numeric(self):
+        track_transport = FakeTransport([
+            json_response({"result": [{
+                "id": 101,
+                "title": "Numeric Request",
+                "artists": [{"name": "A"}],
+                "albums": [{"id": 201, "title": "Album"}],
+            }]}),
+        ])
+        tracks = self.client(track_transport).get_tracks(["101"])
+        self.assertEqual(tracks[0].track_id, "101:201")
+        self.assertEqual(tracks[0].album_id, "201")
+
+        favorite_transport = FakeTransport([
+            json_response({"result": [{"id": 301}]}),
+            json_response({"result": [{
+                "id": 301,
+                "title": "Favorite",
+                "artists": [{"name": "B"}],
+                "albums": [{"id": 401, "title": "Fav Album"}],
+            }]}),
+        ])
+        favorite = self.client(favorite_transport).fetch_favorite_tracks(uid=1)[0]
+        self.assertEqual(favorite.track_id, "301:401")
+        self.assertEqual(favorite.album_id, "401")
+
+
+class AccountFavoritesTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+
+    def client(self, transport, token="token-secret-value", max_retries=0):
+        return YandexMusicClient(
+            transport,
+            token,
+            sleep=self.clock.sleep,
+            max_retries=max_retries,
+            retry_base_seconds=0.5,
+            clock=self.clock.clock,
+        )
+
+    def test_account_status_parses_top_level_and_nested_account_shapes_with_expiry_and_service_flag(self):
+        token = Token(access_token="token-secret-value", expires_in=3600, obtained_at=100.0)
+        transport = FakeTransport([
+            json_response({"result": {
+                "account": {"uid": 123, "login": " user ", "display_name": "User", "service_available": True},
+                "service_available": False,
+            }}),
+            json_response({"result": {"uid": 456, "login": "", "display_name": "Name"}}),
+            json_response({"result": {
+                "account": {"uid": 789, "service_available": False},
+                "service_available": True,
+            }}),
+        ])
+        client = self.client(transport, token=token)
+
+        nested = client.get_account_status()
+        self.assertEqual(nested, AccountStatus(
+            authenticated=True,
+            uid=123,
+            login="user",
+            display_name="User",
+            service_available=True,
+            token_expires_at=3700.0,
+        ))
+        self.assertEqual(transport.requests[0]["method"], "GET")
+        self.assertTrue(transport.requests[0]["url"].endswith("/account/status"))
+        self.assertEqual(transport.requests[0]["headers"]["Authorization"], "OAuth token-secret-value")
+        self.assertNotIn("token-secret-value", repr(nested))
+        self.assertNotIn("token-secret-value", repr(client))
+
+        top_level = client.get_account_status()
+        self.assertEqual(top_level.uid, 456)
+        self.assertIsNone(top_level.login)
+        self.assertEqual(top_level.display_name, "Name")
+        self.assertTrue(top_level.service_available)
+        self.assertEqual(top_level.token_expires_at, 3700.0)
+
+        outer = client.get_account_status()
+        self.assertEqual(outer.uid, 789)
+        self.assertFalse(outer.service_available)
+        self.assertIsNone(self.client(FakeTransport([json_response({"result": {"account": {"uid": 1}}})])).get_account_status().token_expires_at)
+
+    def test_account_status_requires_uid_and_maps_unauthorized_to_auth_error(self):
+        for payload in (
+            {"result": {"account": {"login": "user"}}},
+            {"result": {"account": []}},
+            {"result": {"uid": "abc"}},
+            {"result": "bad"},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(YandexProtocolError):
+                    self.client(FakeTransport([json_response(payload)])).get_account_status()
+        transport = FakeTransport([HttpResponse(401, {}, b"{}"), HttpResponse(200, {}, b"{}")])
+        with self.assertRaises(YandexAuthError) as caught:
+            self.client(transport, max_retries=2).get_account_status()
+        self.assertEqual(len(transport.requests), 1)
+        self.assertNotIn("token-secret-value", str(caught.exception))
+
+    def test_fetch_favorite_tracks_resolves_uid_and_parses_list_tracks_and_library_shapes(self):
+        list_transport = FakeTransport([
+            json_response({"result": [
+                {
+                    "id": 101,
+                    "album_id": 201,
+                    "title": "One",
+                    "artists": [{"name": "A"}],
+                    "albums": [{"id": 201, "title": "Alb1"}],
+                    "duration_ms": 1000,
+                },
+                {
+                    "id": 102,
+                    "album_id": 202,
+                    "title": "Two",
+                    "artists": [{"name": "B"}],
+                    "albums": [{"id": 202, "title": "Alb2"}],
+                },
+            ]}),
+        ])
+        tracks = self.client(list_transport).fetch_favorite_tracks(uid=777)
+        self.assertEqual([track.track_id for track in tracks], ["101:201", "102:202"])
+        self.assertEqual(tracks[0].title, "One")
+        self.assertEqual(tracks[0].album, "Alb1")
+        self.assertEqual(tracks[0].artists, ("A",))
+        self.assertEqual(tracks[0].duration_ms, 1000)
+        self.assertEqual(len(list_transport.requests), 1)
+        self.assertTrue(list_transport.requests[0]["url"].endswith("/users/777/likes/tracks"))
+        self.assertEqual(list_transport.requests[0]["params"], None)
+
+        short_transport = FakeTransport([
+            json_response({"result": {"account": {"uid": 555}}}),
+            json_response({"result": {"tracks": [{"id": 301, "album_id": 401}]}}),
+            json_response({"result": [{
+                "id": 301,
+                "title": "Three",
+                "artists": [{"name": "C"}],
+                "albums": [{"id": 401, "title": "Alb3"}],
+            }]}),
+        ])
+        short_tracks = self.client(short_transport).fetch_favorite_tracks()
+        self.assertEqual([track.track_id for track in short_tracks], ["301:401"])
+        self.assertEqual(short_tracks[0].title, "Three")
+        self.assertEqual(len(short_transport.requests), 3)
+        self.assertTrue(short_transport.requests[0]["url"].endswith("/account/status"))
+        self.assertTrue(short_transport.requests[1]["url"].endswith("/users/555/likes/tracks"))
+        self.assertTrue(short_transport.requests[2]["url"].endswith("/tracks"))
+        self.assertIn(("track-ids", "301:401"), short_transport.requests[2]["form"])
+
+        library_transport = FakeTransport([
+            json_response({"result": {"library": {"tracks": [{
+                "id": 401,
+                "title": "Library Song",
+                "artists": [{"name": "D"}],
+                "albums": [{"id": 501, "title": "Lib Album"}],
+            }]}}}),
+        ])
+        library_tracks = self.client(library_transport).fetch_favorite_tracks(uid=888)
+        self.assertEqual([track.track_id for track in library_tracks], ["401:501"])
+        self.assertEqual(library_tracks[0].album, "Lib Album")
+        self.assertEqual(library_tracks[0].artists, ("D",))
+
+    def test_fetch_favorite_tracks_enriches_short_entries_preserves_order_dedups_and_keeps_unavailable(self):
+        transport = FakeTransport([
+            json_response({"result": [
+                {"id": 301, "album_id": 401},
+                {"id": 302, "album_id": 402},
+                {"id": 301, "album_id": 401},
+                {"id": 303, "album_id": 403},
+            ]}),
+            json_response({"result": [
+                {
+                    "id": 301,
+                    "title": "Three",
+                    "artists": [{"name": "C"}],
+                    "albums": [{"id": 401, "title": "Alb3"}],
+                },
+                {
+                    "id": 302,
+                    "title": "Four",
+                    "artists": [{"name": "D"}],
+                    "albums": [{"id": 402, "title": "Alb4"}],
+                    "available": False,
+                },
+            ]}),
+        ])
+        tracks = self.client(transport).fetch_favorite_tracks(uid=999)
+
+        self.assertEqual([track.track_id for track in tracks], ["301:401", "302:402", "303:403"])
+        self.assertEqual([track.title for track in tracks], ["Three", "Four", ""])
+        self.assertFalse(tracks[1].available)
+        self.assertFalse(tracks[2].available)
+        self.assertEqual(transport.requests[1]["form"], [
+            ("track-ids", "301:401"),
+            ("track-ids", "302:402"),
+            ("track-ids", "303:403"),
+        ])
+
+    def test_fetch_favorite_tracks_rejects_invalid_uid_shape_and_malformed_entries_without_token_leak(self):
+        for invalid in (0, -1, "123", True):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    self.client(FakeTransport([])).fetch_favorite_tracks(uid=invalid)
+        for payload in (
+            {"result": "bad"},
+            {"result": {"tracks": "bad"}},
+            {"result": {"library": {"tracks": "bad"}}},
+            {"result": ["bad"]},
+            {"result": [{"title": "No Id"}]},
+            {"result": [{"id": 301, "album_id": "bad id"}]},
+            {"result": [{"id": 301, "album_id": True}]},
+            {"result": [{"id": 301, "album_id": 0}]},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(YandexProtocolError):
+                    self.client(FakeTransport([json_response(payload)])).fetch_favorite_tracks(uid=1)
+        transport = FakeTransport([HttpResponse(401, {}, b"{}")])
+        with self.assertRaises(YandexAuthError) as caught:
+            self.client(transport, max_retries=2).fetch_favorite_tracks(uid=1)
+        self.assertEqual(len(transport.requests), 1)
+        self.assertNotIn("token-secret-value", str(caught.exception))
+
+    def test_track_and_album_response_ids_reject_malformed_values(self):
+        for method, args, payload in (
+            ("get_tracks", (["101"],), {"result": [{"id": "abc"}]}),
+            ("get_tracks", (["101"],), {"result": [{"id": True}]}),
+            ("get_albums", (["10"],), {"result": [{"id": "abc"}]}),
+            ("get_albums", (["10"],), {"result": [{"id": True}]}),
+        ):
+            with self.subTest(method=method, payload=payload):
+                with self.assertRaises(YandexProtocolError):
+                    getattr(self.client(FakeTransport([json_response(payload)])), method)(*args)
+
+
 class YandexMusicClientTests(unittest.TestCase):
     def setUp(self):
         self.clock = FakeClock()
@@ -240,6 +792,7 @@ class YandexMusicClientTests(unittest.TestCase):
             sleep=self.clock.sleep,
             max_retries=max_retries,
             retry_base_seconds=0.5,
+            clock=self.clock.clock,
         )
 
     def test_fetches_playlist_and_normalizes_track_metadata(self):
@@ -344,6 +897,27 @@ class YandexMusicClientTests(unittest.TestCase):
             self.client(server_transport, max_retries=1).fetch_playlist("lk.server")
         self.assertEqual(len(server_transport.requests), 2)
 
+    def test_invalid_non_positive_and_past_retry_after_fall_back_to_backoff(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "0"}, b"{}"),
+            HttpResponse(429, {"Retry-After": "-5"}, b"{}"),
+            HttpResponse(429, {"Retry-After": "Thu, 01 Jan 1970 00:00:00 GMT"}, b"{}"),
+            HttpResponse(500, {"Retry-After": "invalid"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=4).fetch_playlist("lk.fallback")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [0.5, 1.0, 2.0, 4.0])
+
+    def test_retry_after_http_date_with_timezone_offset_uses_utc_delta(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "Thu, 01 Jan 1970 01:00:10 +0100"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=1).fetch_playlist("lk.tz")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [10.0])
+
     def test_retry_after_header_is_capped(self):
         transport = FakeTransport([
             HttpResponse(429, {"Retry-After": "999999"}, b"{}"),
@@ -351,7 +925,34 @@ class YandexMusicClientTests(unittest.TestCase):
         ])
         snapshot = self.client(transport, max_retries=1).fetch_playlist("lk.cap")
         self.assertEqual(snapshot.title, "Recovered")
-        self.assertEqual(self.clock.sleeps, [300.0])
+        self.assertEqual(self.clock.sleeps, [MAX_RETRY_AFTER])
+        self.assertEqual(MAX_RETRY_AFTER, 86400.0)
+
+    def test_retry_after_http_date_uses_clock_and_5xx_honors_header(self):
+        transport = FakeTransport([
+            HttpResponse(429, {"Retry-After": "Thu, 01 Jan 1970 00:00:05 GMT"}, b"{}"),
+            HttpResponse(500, {"Retry-After": "7"}, b"{}"),
+            json_response({"result": {"title": "Recovered", "tracks": []}}),
+        ])
+        snapshot = self.client(transport, max_retries=2).fetch_playlist("lk.date")
+        self.assertEqual(snapshot.title, "Recovered")
+        self.assertEqual(self.clock.sleeps, [5.0, 7.0])
+
+    def test_exhausted_retry_errors_expose_retry_after_and_auth_not_retried(self):
+        rate_transport = FakeTransport([HttpResponse(429, {"Retry-After": "4"}, b"{}")])
+        with self.assertRaises(YandexRateLimitError) as rate:
+            self.client(rate_transport, max_retries=0).fetch_playlist("lk.rate-meta")
+        self.assertEqual(rate.exception.retry_after, 4.0)
+
+        unavailable_transport = FakeTransport([HttpResponse(503, {"Retry-After": "6"}, b"{}")])
+        with self.assertRaises(YandexUnavailableError) as unavailable:
+            self.client(unavailable_transport, max_retries=0).fetch_playlist("lk.unavailable-meta")
+        self.assertEqual(unavailable.exception.retry_after, 6.0)
+
+        not_found = FakeTransport([HttpResponse(404, {}, b"{}")])
+        with self.assertRaises(YandexMusicError):
+            self.client(not_found, max_retries=2).fetch_playlist("lk.missing")
+        self.assertEqual(len(not_found.requests), 1)
 
     def test_malformed_json_raises_protocol_error(self):
         transport = FakeTransport([HttpResponse(200, {}, b"not-json")])

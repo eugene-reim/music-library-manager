@@ -113,7 +113,7 @@ The repository also contains foundation pieces already merged on `main`: the sta
 
 ### Adapters and external sources
 
-- The Yandex Music adapter is a minimal in-house worker library with no dependency on `yandex-music-downloader`.
+- The Yandex Music adapter is a minimal in-house worker library with no dependency on `yandex-music-downloader`. Its typed client contract covers authorization state, favorites, tracks, albums, download info, safe token sources/masking and retry/rate-limit handling; see [yandex-music-client.md](yandex-music-client.md).
 - Only user authorization and permitted APIs are used, respecting limits and `Retry-After`.
 - The token is stored in an external secret file or worker environment and never enters git, SQLite, the API, logs or audit.
 - Worker fetches favorites, matches them with the catalog and downloads permitted tracks into temporary staging. The completed file atomically enters `inbox` and goes through the same import pipeline.

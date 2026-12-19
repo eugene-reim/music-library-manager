@@ -71,6 +71,7 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/library-contract.md](docs/library-contract.md)
 - [docs/version-protection.md](docs/version-protection.md)
 - [docs/github-workflow.md](docs/github-workflow.md)
+- [docs/yandex-music-client.md](docs/yandex-music-client.md)
 - [docs/yandex-playlist-monitor.md](docs/yandex-playlist-monitor.md)
 - [backend/README.md](backend/README.md)
 - [frontend/README.md](frontend/README.md)
