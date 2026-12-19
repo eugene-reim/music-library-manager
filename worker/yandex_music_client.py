@@ -671,6 +671,67 @@ class YandexMusicClient:
                 tracks.append(_normalize_track(full, key, album_id))
         return tracks
 
+    def get_account_status(self) -> "AccountStatus":
+        data = self._request_json("GET", "/account/status")
+        if not isinstance(data, dict):
+            raise YandexProtocolError("invalid account status response")
+        if "account" in data:
+            account = data.get("account")
+            if not isinstance(account, dict):
+                raise YandexProtocolError("invalid account status response")
+        else:
+            account = data
+        uid = _positive_int(account.get("uid"))
+        if uid is None:
+            raise YandexProtocolError("account status has no uid")
+        login_value = account.get("login")
+        login = str(login_value).strip() if isinstance(login_value, str) and login_value.strip() else None
+        display_value = account.get("display_name")
+        display_name = (
+            str(display_value).strip()
+            if isinstance(display_value, str) and display_value.strip()
+            else None
+        )
+        service_available = True
+        if isinstance(account.get("service_available"), bool):
+            service_available = account["service_available"]
+        elif isinstance(data.get("service_available"), bool):
+            service_available = data["service_available"]
+        return AccountStatus(
+            authenticated=True,
+            uid=uid,
+            login=login,
+            display_name=display_name,
+            service_available=service_available,
+            token_expires_at=self._token_expires_at,
+        )
+
+    def fetch_favorite_tracks(self, uid: Optional[int] = None) -> List["Track"]:
+        if uid is None:
+            uid = self.get_account_status().uid
+        elif isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+            raise ValueError("uid must be a positive integer")
+        encoded_uid = urllib.parse.quote(str(uid), safe="")
+        data = self._request_json("GET", f"/users/{encoded_uid}/likes/tracks")
+        entries = _favorite_entries(data)
+        ordered: List[Tuple[str, Optional[Track]]] = []
+        seen = set()
+        missing_keys: List[str] = []
+        for entry in entries:
+            key, full, album_id = _favorite_entry(entry)
+            if key in seen:
+                continue
+            seen.add(key)
+            if full is not None:
+                ordered.append((key, _normalize_track(full, key, album_id)))
+            else:
+                ordered.append((key, None))
+                missing_keys.append(key)
+        enriched: Dict[str, Track] = {}
+        if missing_keys:
+            enriched = {track.track_id: track for track in self.get_tracks(missing_keys)}
+        return [track if track is not None else enriched.get(key, _normalize_track(None, key)) for key, track in ordered]
+
     def get_albums(self, album_ids: Sequence[str]) -> List["Album"]:
         keys = _validate_album_ids(album_ids)
         albums: List[Album] = []
@@ -951,6 +1012,58 @@ def _normalize_track(
         available=available,
         isrc=isrc,
     )
+
+
+def _favorite_entries(data: Any) -> List[Any]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        if "library" in data:
+            library = data.get("library")
+            if not isinstance(library, dict) or not isinstance(library.get("tracks"), list):
+                raise YandexProtocolError("invalid favorite tracks response")
+            return library["tracks"]
+        if isinstance(data.get("tracks"), list):
+            return data["tracks"]
+    raise YandexProtocolError("invalid favorite tracks response")
+
+
+def _favorite_entry(raw: Any) -> Tuple[str, Optional[Dict[str, Any]], Optional[str]]:
+    if not isinstance(raw, dict):
+        raise YandexProtocolError("invalid favorite track entry")
+    nested = raw.get("track") if isinstance(raw.get("track"), dict) else None
+    base = nested or raw
+    numeric_id = _positive_int(_first_value(raw, "id"))
+    if numeric_id is None:
+        numeric_id = _positive_int(_first_value(base, "id"))
+    if numeric_id is None:
+        raise YandexProtocolError("invalid favorite track entry")
+    album_value = _first_value(raw, "album_id", "albumId")
+    if album_value in (None, "") and nested is not None:
+        album_value = _first_value(nested, "album_id", "albumId")
+    album_id = str(album_value) if album_value not in (None, "") else None
+    if album_id is None:
+        albums = [
+            item
+            for item in (base.get("albums") or [])
+            if isinstance(item, dict) and item.get("id") is not None
+        ]
+        if albums:
+            album_id = str(albums[0]["id"])
+    key = f"{numeric_id}:{album_id}" if album_id is not None else str(numeric_id)
+    looks_full = nested is not None or any(field in raw for field in ("title", "artists", "albums"))
+    full = nested if nested is not None else (raw if looks_full else None)
+    return key, full, album_id
+
+
+@dataclass(frozen=True)
+class AccountStatus:
+    authenticated: bool
+    uid: Optional[int]
+    login: Optional[str]
+    display_name: Optional[str]
+    service_available: bool
+    token_expires_at: Optional[float]
 
 
 @dataclass(frozen=True)
