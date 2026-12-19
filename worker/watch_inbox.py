@@ -32,6 +32,7 @@ from duplicate_service import (
     recompute_duplicates,
     record_duplicate_result,
 )
+from library_import import import_to_library
 from metadata_pipeline import (
     evaluate_musicbrainz_candidates,
     extract_metadata,
@@ -45,8 +46,6 @@ LIBRARY = Path(os.environ.get("MUSIC_LIBRARY", "/music/library"))
 QUARANTINE = Path(os.environ.get("MUSIC_QUARANTINE", "/music/quarantine"))
 DATABASE_DIR = Path(os.environ.get("MUSIC_DATABASE_DIR", "/music/database"))
 CONFIG_DIR = Path(os.environ.get("MUSIC_CONFIG_DIR", "/config"))
-BEET_CONFIG = Path(os.environ.get("BEET_CONFIG", str(CONFIG_DIR / "config.yaml")))
-BEET = os.environ.get("BEET_BIN", "/lsiopy/bin/beet")
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "10"))
 SETTLE_SECONDS = int(os.environ.get("SETTLE_SECONDS", "5"))
 MB_ENABLED = os.environ.get("MUSICBRAINZ_ENABLED", "1") not in {"0", "false", "no"}
@@ -341,42 +340,6 @@ def build_meta_from_mb(base_title, input_title, duration, selected):
     return meta
 
 
-def library_files():
-    if not LIBRARY.exists():
-        return set()
-    return {str(path) for path in LIBRARY.rglob("*") if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS}
-
-
-def import_via_beets(path, meta):
-    before = library_files()
-    command = [BEET, "-c", str(BEET_CONFIG), "import", "-A", "-q", "--quiet-fallback", "asis",
-               "--set", f"artist={meta['artist_display']}", "--set", f"title={meta['title']}"]
-    if meta.get("album"):
-        command += ["--set", f"album={meta['album']}", "--set", f"albumartist={meta['albumartist']}",
-                    "--set", f"track={meta.get('track') or 1}", "--set", f"disc={meta.get('disc') or 1}"]
-        if meta.get("release_date"):
-            command += ["--set", f"date={meta['release_date']}"]
-        if meta.get("mb_releasegroupid"):
-            command += ["--set", f"mb_releasegroupid={meta['mb_releasegroupid']}"]
-    else:
-        command.append("-s")
-    if meta.get("mb_recording_id"):
-        command += ["--set", f"mb_trackid={meta['mb_recording_id']}"]
-    if meta.get("mb_release_id"):
-        command += ["--set", f"mb_albumid={meta['mb_release_id']}"]
-    result = subprocess.run(command + [str(path)], capture_output=True, text=True, timeout=600)
-    added = [Path(raw) for raw in sorted(library_files() - before)]
-    if result.returncode != 0 or path.exists() or len(added) != 1:
-        return None, result, added
-    try:
-        from tag_writer import write_tags
-        write_tags(added[0], meta)
-    except Exception as error:
-        failure = subprocess.CompletedProcess(result.args, 1, result.stdout, f"tag writer failed: {type(error).__name__}: {error}")
-        return None, failure, added
-    return added[0], result, added
-
-
 def seed_library(db):
     for path in audio_files(LIBRARY):
         relative = path.relative_to(LIBRARY).as_posix()
@@ -644,23 +607,17 @@ def process_file(path, db, duplicate_config=None):
                             "metadata_decision": decision,
                         })
         return
-    final_path, beets_result, added = import_via_beets(path, meta)
-    if not final_path:
+    try:
+        final_path = import_to_library(path, meta, LIBRARY)
+    except Exception as error:
         if override:
             db.set_review_status(override["review_id"], "failed", "reprocess import failed")
         details = {
-            "returncode": beets_result.returncode,
-            "stdout": (beets_result.stdout or "")[-1000:],
-            "stderr": (beets_result.stderr or "")[-1000:],
-            "added": [str(item) for item in added],
+            "error": f"{type(error).__name__}: {error}",
             "metadata_decision": decision,
         }
         if path.exists():
             quarantine_file(path, "import_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details)
-        elif added:
-            for item in added:
-                if item.exists():
-                    quarantine_file(item, "tag_write_failed", db, sha256=digest, title=meta["title"], artist=meta["artist_display"], album=meta.get("album"), details=details)
         else:
             db.add_history(path.name, None, digest, "import_failed_after_move", note=json.dumps(details, ensure_ascii=False)[:2000])
             log(f"ERROR import failed after source move: {details}")

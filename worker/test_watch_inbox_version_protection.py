@@ -76,7 +76,7 @@ class WatchInboxVersionProtectionTests(unittest.TestCase):
         self._patch("sha256_file", return_value=self.digest)
         self.path = self.inbox / "Artist - Song.flac"
         self.path.write_bytes(b"incoming-audio")
-        self._patch("import_via_beets", side_effect=AssertionError("protected variant must not import"))
+        self._patch("import_to_library", side_effect=AssertionError("protected variant must not import"))
 
     def _patch(self, name, **kwargs):
         patcher = mock.patch.object(watch_inbox, name, **kwargs)

@@ -2,7 +2,6 @@ import contextlib
 import io
 import json
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -103,14 +102,14 @@ class WatchInboxMetadataTests(unittest.TestCase):
     def _fake_import(self, target_relative):
         captured = {}
 
-        def fake_import(path, meta):
+        def fake_import(path, meta, library_root=None):
             captured["meta"] = meta
             target = self.library / target_relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(path), str(target))
-            return target, subprocess.CompletedProcess([], 0, "", ""), [target]
+            return target
 
-        self._patch("import_via_beets", side_effect=fake_import)
+        self._patch("import_to_library", side_effect=fake_import)
         return captured
 
     def test_ambiguous_candidates_go_to_review_with_stored_decision_and_untouched_file(self):
@@ -121,7 +120,7 @@ class WatchInboxMetadataTests(unittest.TestCase):
                 releases=[make_release(id="rel-2")],
             ),
         ])
-        self._patch("import_via_beets", side_effect=AssertionError("ambiguous file must not import"))
+        self._patch("import_to_library", side_effect=AssertionError("ambiguous file must not import"))
 
         self._process()
 
@@ -153,7 +152,7 @@ class WatchInboxMetadataTests(unittest.TestCase):
     def test_conflicting_version_goes_to_review_with_candidate_reasons(self):
         self.audio["tags"]["title"] = "Song (Live)"
         self._patch("musicbrainz_lookup", return_value=[make_candidate(title="Song")])
-        self._patch("import_via_beets", side_effect=AssertionError("conflicting file must not import"))
+        self._patch("import_to_library", side_effect=AssertionError("conflicting file must not import"))
 
         self._process()
 
@@ -166,12 +165,12 @@ class WatchInboxMetadataTests(unittest.TestCase):
 
     def test_matched_file_imports_with_stored_confidence_decision_and_evidence(self):
         self._patch("musicbrainz_lookup", return_value=[make_candidate()])
-        captured = self._fake_import("Artist/Album/01 Song.flac")
+        captured = self._fake_import("Artist/2020 - Album/01 Song.flac")
 
         self._process()
 
         self.assertFalse(self.path.exists())
-        target = self.library / "Artist/Album/01 Song.flac"
+        target = self.library / "Artist/2020 - Album/01 Song.flac"
         self.assertTrue(target.is_file())
         self.assertEqual(captured["meta"]["mb_recording_id"], "rec-1")
         self.assertEqual(captured["meta"]["album"], "Album")
@@ -219,7 +218,7 @@ class WatchInboxMetadataTests(unittest.TestCase):
             },
         )
         self._patch("musicbrainz_lookup", side_effect=AssertionError("manual override must not call MusicBrainz"))
-        self._fake_import("Artist/Override Song.flac")
+        self._fake_import("Override Album Artist/2021 - Override Album/07 Override Song.flac")
 
         self._process()
 
@@ -285,7 +284,7 @@ class WatchInboxMetadataTests(unittest.TestCase):
 
     def test_musicbrainz_unavailable_leaves_file_in_inbox_for_retry(self):
         self._patch("musicbrainz_lookup", side_effect=watch_inbox.MusicBrainzUnavailable("down"))
-        self._patch("import_via_beets", side_effect=AssertionError("unavailable match must not import"))
+        self._patch("import_to_library", side_effect=AssertionError("unavailable match must not import"))
         watch_inbox._seen[str(self.path)] = ((1, 1), 0)
         self.addCleanup(watch_inbox._seen.clear)
 
@@ -324,7 +323,7 @@ class WatchInboxMetadataTests(unittest.TestCase):
 
     def test_exact_duplicate_quarantines_without_review(self):
         existing = self._seed_existing_file(self.digest)
-        self._patch("import_via_beets", side_effect=AssertionError("duplicate must not import"))
+        self._patch("import_to_library", side_effect=AssertionError("duplicate must not import"))
 
         self._process()
 
@@ -349,7 +348,7 @@ class WatchInboxMetadataTests(unittest.TestCase):
 
     def test_acoustic_duplicate_quarantines_without_review(self):
         existing = self._seed_existing_file("b" * 64)
-        self._patch("import_via_beets", side_effect=AssertionError("duplicate must not import"))
+        self._patch("import_to_library", side_effect=AssertionError("duplicate must not import"))
 
         self._process()
 
