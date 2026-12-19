@@ -53,18 +53,19 @@ def _logical_path(value, default_volume):
     return f"{default_volume}/{name}"
 
 
-def _unique_destination(inbox_dir, source, review_id, job_id):
+def _unique_destination(inbox_dir, source, review_id, job_id, reserved_names=None):
     inbox_dir.mkdir(parents=True, exist_ok=True)
+    reserved_names = set(reserved_names or ())
     destination = inbox_dir / source.name
-    if not destination.exists():
+    if not destination.exists() and source.name not in reserved_names:
         return destination
     destination = inbox_dir / f"{source.stem}.review-{review_id}-{job_id[-8:]}{source.suffix}"
-    if not destination.exists():
+    if not destination.exists() and destination.name not in reserved_names:
         return destination
     index = 2
     while True:
         candidate = inbox_dir / f"{source.stem}.review-{review_id}-{job_id[-8:]}-{index}{source.suffix}"
-        if not candidate.exists():
+        if not candidate.exists() and candidate.name not in reserved_names:
             return candidate
         index += 1
 
@@ -204,7 +205,7 @@ def _fail_claimed_review(db, job_id, worker_id, review_id, action, error_code, e
                 "INSERT INTO import_history(inbox_path, quarantined_path, sha256, outcome, recording_id, "
                 "file_id, review_id, note, created_at) VALUES(?,?,?,?,NULL,NULL,?,?,?)",
                 (
-                    review.get("inbox_path"),
+                    _logical_path(review.get("inbox_path"), "inbox"),
                     _logical_path(review.get("quarantined_path"), "quarantine"),
                     review.get("sha256"),
                     "review_failed",
@@ -323,12 +324,11 @@ def _finalize_reject(db, job_id, worker_id, review, payload, now):
     return result
 
 
-def _finalize_move_result(db, job_id, worker_id, review, action, metadata, destination_name, revision, now):
+def _finalize_move_result(
+    db, job_id, worker_id, review, action, metadata, destination_name, revision, now, digest=None
+):
+    digest = digest or review.get("sha256")
     if action == "approve":
-        digest = review.get("sha256")
-        source = _resolve_source(review, DEFAULT_QUARANTINE)
-        if not digest and source.is_file():
-            digest = sha256_file(source)
         db.conn.execute(
             "INSERT INTO manual_overrides(sha256, review_id, metadata_json, created_at, applied_at, applied_file_id) "
             "VALUES(?,?,?,?,NULL,NULL) ON CONFLICT(sha256) DO UPDATE SET "
@@ -339,7 +339,6 @@ def _finalize_move_result(db, job_id, worker_id, review, action, metadata, desti
         resolution_note = f"metadata approved; inbox/{destination_name}"
         outcome = "review_approved"
     else:
-        digest = review.get("sha256")
         db.conn.execute("DELETE FROM manual_overrides WHERE sha256=?", (digest,))
         resolution_note = f"requeued for automatic processing; inbox/{destination_name}"
         outcome = "review_requeued_auto"
@@ -401,24 +400,6 @@ def _finalize_move_result(db, job_id, worker_id, review, action, metadata, desti
     return result
 
 
-def _finish_move_phase(db, job, worker_id, destination_name, now):
-    action = job["payload"]["action"]
-    review_id = job["payload"]["review_id"]
-    review = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
-    if review is None:
-        raise RuntimeError("review missing during finalize")
-    review = dict(review)
-    metadata = job["payload"].get("metadata") if action == "approve" else None
-    destination_relative = _logical_path(destination_name, "inbox")
-    result = _finalize_move_result(
-        db, job["id"], worker_id, review, action, metadata, destination_name,
-        int(review["revision"]), now,
-    )
-    if destination_relative != destination_name:
-        pass
-    return result
-
-
 def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarantine_dir=None):
     inbox_dir = Path(inbox_dir) if inbox_dir is not None else DEFAULT_INBOX
     quarantine_dir = Path(quarantine_dir) if quarantine_dir is not None else DEFAULT_QUARANTINE
@@ -469,6 +450,7 @@ def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarant
         _fail_claimed_review(db, job_id, worker_id, review_id, action, "file_missing", summary)
         return {"job_id": job_id, "status": "failed_terminal", "error_code": "file_missing", "error_summary": summary}
     metadata = payload.get("metadata") if action == "approve" else None
+    digest = review.get("sha256") or sha256_file(source)
     destination = None
     phase_revision = int(review["revision"]) + 1
     try:
@@ -477,13 +459,22 @@ def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarant
         if current is None or int(current["revision"]) != int(review["revision"]) or current["status"] != review["status"]:
             db.conn.rollback()
             return _fail_job(db, job_id, worker_id, "stale_revision", "Review changed before the job could be applied.", action, review_id)
-        destination = _unique_destination(inbox_dir, source, review_id, job_id)
+        reserved_names = set()
+        for other in db.conn.execute(
+            "SELECT result_json FROM jobs WHERE type='review.apply' AND status='running' AND id<>?",
+            (job_id,),
+        ).fetchall():
+            other_intent = _safe_json(other["result_json"], {})
+            if other_intent.get("step") == "moving" and other_intent.get("destination"):
+                reserved_names.add(other_intent["destination"])
+        destination = _unique_destination(inbox_dir, source, review_id, job_id, reserved_names)
         intent = {
             "step": "moving",
             "review_id": review_id,
             "action": action,
             "revision": phase_revision,
             "destination": destination.name,
+            "digest": digest,
         }
         cursor = db.conn.execute(
             "UPDATE review_queue SET status='queued', revision=?, resolution_note=? "
@@ -516,7 +507,8 @@ def process_review_job(db, job_id, worker_id="worker-1", inbox_dir=None, quarant
             db.conn.rollback()
             return {"job_id": job_id, "status": "failed_retryable", "error_code": "reconcile_required", "error_summary": "Review state changed during file move."}
         result = _finalize_move_result(
-            db, job_id, worker_id, dict(updated_review), action, metadata, destination.name, phase_revision, now_iso()
+            db, job_id, worker_id, dict(updated_review), action, metadata, destination.name,
+            phase_revision, now_iso(), digest=digest,
         )
         db.conn.commit()
     except Exception:
@@ -567,6 +559,9 @@ def reconcile_review_jobs(db, inbox_dir=None, quarantine_dir=None):
                 db.conn.rollback()
                 results.append(_fail_job(db, job["id"], job.get("worker_id") or "worker", "review_state_conflict", "Review state conflict during reconciliation.", action, review_id))
                 continue
+            reconcile_digest = intent.get("digest") or current_review["sha256"]
+            if not reconcile_digest:
+                reconcile_digest = sha256_file(destination if destination.is_file() else source)
             result = _finalize_move_result(
                 db,
                 job["id"],
@@ -577,6 +572,7 @@ def reconcile_review_jobs(db, inbox_dir=None, quarantine_dir=None):
                 destination_name,
                 int(current_review["revision"]),
                 now_iso(),
+                digest=reconcile_digest,
             )
             db.conn.commit()
             results.append({"job_id": job["id"], "status": "succeeded", "result": result})

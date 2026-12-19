@@ -279,5 +279,65 @@ class ReviewWorkerTests(unittest.TestCase):
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 1)
 
 
+    def test_failed_history_inbox_path_is_logical_and_missing_sha_is_computed_before_move(self):
+        import hashlib
+
+        self.seed_review(sha256="")
+        self.db.conn.execute("UPDATE review_queue SET inbox_path=? WHERE id=1", ("/home/secret/inbox/song-1.mp3",))
+        self.db.conn.commit()
+        self.queue_job("job-sha", "approve")
+        claim_review_job(self.db, worker_id="worker-a")
+        result = process_review_job(self.db, "job-sha", worker_id="worker-a", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        expected = hashlib.sha256(b"audio-bytes").hexdigest()
+        override = self.db.conn.execute("SELECT sha256 FROM manual_overrides").fetchone()
+        self.assertEqual(override["sha256"], expected)
+        history = self.db.conn.execute("SELECT inbox_path, sha256 FROM import_history ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(history["inbox_path"], "inbox/song-1.mp3")
+        self.assertEqual(history["sha256"], expected)
+
+        source2 = self.seed_review(2, sha256="sha-2")
+        source2.unlink()
+        self.db.conn.execute("UPDATE review_queue SET inbox_path=? WHERE id=2", ("/home/secret/inbox/song-2.mp3",))
+        self.db.conn.commit()
+        self.queue_job("job-fail", "approve", review_id=2)
+        claim_review_job(self.db, worker_id="worker-b")
+        process_review_job(self.db, "job-fail", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        failed_history = self.db.conn.execute("SELECT inbox_path FROM import_history WHERE outcome='review_failed'").fetchone()
+        self.assertEqual(failed_history["inbox_path"], "inbox/song-2.mp3")
+
+    def test_reserved_destination_from_running_job_prevents_same_basename_collision(self):
+        self.seed_review(1)
+        self.seed_review(2)
+        first_dir = self.quarantine / "first"
+        second_dir = self.quarantine / "second"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        first_source = first_dir / "same.mp3"
+        second_source = second_dir / "same.mp3"
+        first_source.write_bytes(b"audio-one")
+        second_source.write_bytes(b"audio-two")
+        self.db.conn.execute("UPDATE review_queue SET quarantined_path=? WHERE id=1", (str(first_source),))
+        self.db.conn.execute("UPDATE review_queue SET quarantined_path=? WHERE id=2", (str(second_source),))
+        self.db.conn.commit()
+        self.queue_job("job-a", "approve", review_id=1)
+        self.queue_job("job-b", "approve", review_id=2)
+        claim_review_job(self.db, worker_id="worker-a")
+        claim_review_job(self.db, worker_id="worker-b")
+        self.db.conn.execute("UPDATE review_queue SET status='queued', revision=2 WHERE id=1")
+        self.db.conn.execute(
+            "UPDATE jobs SET result_json=? WHERE id='job-a'",
+            (json.dumps({"step": "moving", "destination": "same.mp3", "review_id": 1, "action": "approve", "revision": 2}),),
+        )
+        self.db.conn.commit()
+        result = process_review_job(self.db, "job-b", worker_id="worker-b", inbox_dir=self.inbox, quarantine_dir=self.quarantine)
+        self.assertEqual(result["status"], "succeeded")
+        moved_names = [path.name for path in self.inbox.iterdir()]
+        self.assertEqual(len(moved_names), 1)
+        self.assertNotEqual(moved_names[0], "same.mp3")
+        first_source.rename(self.inbox / "same.mp3")
+        self.assertEqual(sorted(path.read_bytes() for path in self.inbox.iterdir()), [b"audio-one", b"audio-two"])
+
+
 if __name__ == "__main__":
     unittest.main()
