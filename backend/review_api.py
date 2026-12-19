@@ -246,7 +246,8 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
     active_job = db.execute(
         text(
             "SELECT id FROM jobs WHERE type='review.apply' AND review_id=:id "
-            "AND status IN ('queued', 'running') ORDER BY created_at DESC, id DESC LIMIT 1"
+            "AND status IN ('queued', 'running', 'failed_retryable') "
+            "ORDER BY created_at DESC, id DESC LIMIT 1"
         ),
         {"id": review_id},
     ).mappings().first()
@@ -256,8 +257,8 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
             code="review_job_active",
             title="Review decision already queued",
             detail=(
-                f"Job {active_job['id']} is already queued or running for this review. "
-                "Wait for it to finish before sending another decision."
+                f"Job {active_job['id']} is already queued, running or waiting for retry "
+                "for this review. Wait for it to finish before sending another decision."
             ),
             instance=request.url.path,
             request_id=request_id,
@@ -362,7 +363,8 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
         active_job = db.execute(
             text(
                 "SELECT id FROM jobs WHERE type='review.apply' AND review_id=:id "
-                "AND status IN ('queued', 'running') ORDER BY created_at DESC, id DESC LIMIT 1"
+                "AND status IN ('queued', 'running', 'failed_retryable') "
+                "ORDER BY created_at DESC, id DESC LIMIT 1"
             ),
             {"id": review_id},
         ).mappings().first()
@@ -372,8 +374,8 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
                 code="review_job_active",
                 title="Review decision already queued",
                 detail=(
-                    f"Job {active_job['id']} is already queued or running for this review. "
-                    "Wait for it to finish before sending another decision."
+                    f"Job {active_job['id']} is already queued, running or waiting for retry "
+                    "for this review. Wait for it to finish before sending another decision."
                 ),
                 instance=request.url.path,
                 request_id=request_id,

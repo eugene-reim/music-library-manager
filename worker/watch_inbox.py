@@ -1678,6 +1678,17 @@ def _add_seconds(base, seconds):
     return (moment + timedelta(seconds=int(seconds))).isoformat(timespec="seconds")
 
 
+def _ingest_max_attempts(job, policy):
+    value = job.get("max_attempts")
+    if value is None:
+        return policy.max_attempts
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return policy.max_attempts
+    return parsed if parsed > 0 else policy.max_attempts
+
+
 def _record_reconcile_retry(
     db, job, code, summary, *, now, next_run_at, logical_inbox=None
 ):
@@ -1686,27 +1697,85 @@ def _record_reconcile_retry(
     summary_text = str(summary)
     worker_id = job.get("worker_id") or "worker"
     from_status = job["status"]
+    if from_status not in ("running", "failed_retryable"):
+        return {
+            "job_id": job["id"],
+            "status": "rejected",
+            "current_status": job.get("status"),
+            "error_code": code_text,
+            "error_summary": summary_text,
+        }
     policy = policy_for(job["type"])
-    attempt_count = int(job.get("attempt_count") or 0)
-    max_attempts = job.get("max_attempts") or policy.max_attempts
+    max_attempts = _ingest_max_attempts(job, policy)
+    previous_attempt_count = int(job.get("attempt_count") or 0)
+    if from_status == "failed_retryable":
+        attempt_count = previous_attempt_count + 1
+    else:
+        attempt_count = previous_attempt_count
+    will_retry = attempt_count < max_attempts
+    target_status = "failed_retryable" if will_retry else "failed_terminal"
+    event_name = "retry_scheduled" if will_retry else "failed"
     details = {
         "error_code": code_text,
         "error_summary": summary_text,
         "attempt_count": attempt_count,
         "max_attempts": max_attempts,
-        "next_run_at": next_run_at,
-        "retryable": True,
     }
+    if will_retry:
+        details["next_run_at"] = next_run_at
+        details["retryable"] = True
     if logical_inbox:
         details["inbox_path"] = logical_inbox
     try:
         _begin_immediate(db)
-        cursor = db.conn.execute(
-            "UPDATE jobs SET status='failed_retryable', error_code=?, "
-            "error_summary=?, next_run_at=?, finished_at=NULL, lease_until=NULL, "
-            "updated_at=? WHERE id=? AND status=?",
-            (code_text, summary_text, next_run_at, stamp, job["id"], from_status),
-        )
+        if from_status == "failed_retryable":
+            if will_retry:
+                cursor = db.conn.execute(
+                    "UPDATE jobs SET status='failed_retryable', attempt_count=?, "
+                    "error_code=?, error_summary=?, next_run_at=?, finished_at=NULL, "
+                    "lease_until=NULL, updated_at=? "
+                    "WHERE id=? AND status='failed_retryable' AND attempt_count=?",
+                    (
+                        attempt_count,
+                        code_text,
+                        summary_text,
+                        next_run_at,
+                        stamp,
+                        job["id"],
+                        previous_attempt_count,
+                    ),
+                )
+            else:
+                cursor = db.conn.execute(
+                    "UPDATE jobs SET status='failed_terminal', attempt_count=?, "
+                    "error_code=?, error_summary=?, next_run_at=NULL, finished_at=?, "
+                    "lease_until=NULL, updated_at=? "
+                    "WHERE id=? AND status='failed_retryable' AND attempt_count=?",
+                    (
+                        attempt_count,
+                        code_text,
+                        summary_text,
+                        stamp,
+                        stamp,
+                        job["id"],
+                        previous_attempt_count,
+                    ),
+                )
+        else:
+            if will_retry:
+                cursor = db.conn.execute(
+                    "UPDATE jobs SET status='failed_retryable', error_code=?, "
+                    "error_summary=?, next_run_at=?, finished_at=NULL, lease_until=NULL, "
+                    "updated_at=? WHERE id=? AND status='running'",
+                    (code_text, summary_text, next_run_at, stamp, job["id"]),
+                )
+            else:
+                cursor = db.conn.execute(
+                    "UPDATE jobs SET status='failed_terminal', error_code=?, "
+                    "error_summary=?, next_run_at=NULL, finished_at=?, lease_until=NULL, "
+                    "updated_at=? WHERE id=? AND status='running'",
+                    (code_text, summary_text, stamp, stamp, job["id"]),
+                )
         if cursor.rowcount != 1:
             current = db.conn.execute(
                 "SELECT status FROM jobs WHERE id=?", (job["id"],)
@@ -1721,30 +1790,35 @@ def _record_reconcile_retry(
             }
         if from_status == "running":
             db.conn.execute(
-                "UPDATE job_attempts SET status='failed_retryable', error_code=?, "
-                "error_summary=?, finished_at=?, lease_until=NULL "
+                "UPDATE job_attempts SET status=?, error_code=?, error_summary=?, "
+                "finished_at=?, lease_until=NULL "
                 "WHERE job_id=? AND status='running'",
-                (code_text, summary_text, stamp, job["id"]),
+                (target_status, code_text, summary_text, stamp, job["id"]),
             )
         else:
-            attempt = db.conn.execute(
-                "SELECT id FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
-                (job["id"],),
-            ).fetchone()
-            if attempt is not None:
-                db.conn.execute(
-                    "UPDATE job_attempts SET error_code=?, error_summary=?, "
-                    "finished_at=?, lease_until=NULL "
-                    "WHERE id=? AND status='failed_retryable'",
-                    (code_text, summary_text, stamp, attempt["id"]),
-                )
+            db.conn.execute(
+                "INSERT INTO job_attempts(job_id, attempt_number, worker_id, status, "
+                "error_code, error_summary, started_at, finished_at, lease_until) "
+                "VALUES(?,?,?,?,?,?,?,?,NULL)",
+                (
+                    job["id"],
+                    attempt_count,
+                    worker_id,
+                    target_status,
+                    code_text,
+                    summary_text,
+                    stamp,
+                    stamp,
+                ),
+            )
         db.conn.execute(
             "INSERT INTO job_events(job_id, event, from_status, to_status, "
-            "details_json, created_at) VALUES(?, 'retry_scheduled', ?, "
-            "'failed_retryable', ?, ?)",
+            "details_json, created_at) VALUES(?, ?, ?, ?, ?, ?)",
             (
                 job["id"],
+                event_name,
                 from_status,
+                target_status,
                 json.dumps(details, ensure_ascii=False),
                 stamp,
             ),
@@ -1772,13 +1846,15 @@ def _record_reconcile_retry(
     except Exception:
         db.conn.rollback()
         raise
-    return {
+    response = {
         "job_id": job["id"],
-        "status": "failed_retryable",
+        "status": target_status,
         "error_code": code_text,
         "error_summary": summary_text,
-        "next_run_at": next_run_at,
     }
+    if will_retry:
+        response["next_run_at"] = next_run_at
+    return response
 
 
 def _fail_reconciled_retryable(db, job, code, summary, *, now, logical_inbox=None):
@@ -1791,7 +1867,10 @@ def _fail_reconciled_retryable(db, job, code, summary, *, now, logical_inbox=Non
         }
     current = _current_time(now)
     policy = policy_for(job["type"])
-    delay = calculate_retry_delay(int(job.get("attempt_count") or 0), policy)
+    attempt_count = int(job.get("attempt_count") or 0)
+    if job["status"] == "failed_retryable":
+        attempt_count += 1
+    delay = calculate_retry_delay(attempt_count, policy)
     next_run_at = _add_seconds(current, delay)
     return _record_reconcile_retry(
         db,

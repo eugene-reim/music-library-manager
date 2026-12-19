@@ -1,4 +1,4 @@
-"""worker runtime heartbeat and ingest snapshot index
+"""worker runtime heartbeat and active job indexes
 
 Revision ID: 0005_worker_runtime
 Revises: 0004_review_workflow
@@ -33,8 +33,19 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
 )
 """
 
+ACTIVE_REVIEW_INDEX_NAME = "uq_jobs_active_review_apply"
 ACTIVE_INGEST_INDEX_NAME = "uq_jobs_active_ingest_snapshot"
 
+ACTIVE_REVIEW_INDEX_SQL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_REVIEW_INDEX_NAME} "
+    "ON jobs(review_id) "
+    "WHERE type='review.apply' AND status IN ('queued', 'running', 'failed_retryable')"
+)
+LEGACY_ACTIVE_REVIEW_INDEX_SQL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_REVIEW_INDEX_NAME} "
+    "ON jobs(review_id) "
+    "WHERE type='review.apply' AND status IN ('queued', 'running')"
+)
 ACTIVE_INGEST_INDEX_SQL = (
     f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_INGEST_INDEX_NAME} "
     "ON jobs(entity_id) "
@@ -42,30 +53,32 @@ ACTIVE_INGEST_INDEX_SQL = (
 )
 
 MIGRATION_DUPLICATE_SUMMARY = "duplicate active ingest job cancelled during migration"
+MIGRATION_DUPLICATE_REVIEW_SUMMARY = "duplicate active review job cancelled during migration"
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _cancel_duplicate_active_ingest_jobs() -> None:
+def _cancel_duplicate_active_jobs(*, job_type, key_column, summary) -> None:
     tables = set(sa.inspect(op.get_bind()).get_table_names())
     if "jobs" not in tables:
         return
     bind = op.get_bind()
     rows = bind.execute(
         sa.text(
-            "SELECT id, entity_id, status FROM jobs "
-            "WHERE type='ingest.process' AND entity_id IS NOT NULL "
+            f"SELECT id, {key_column}, status FROM jobs "
+            f"WHERE type=:job_type AND {key_column} IS NOT NULL "
             "AND status IN ('queued', 'running', 'failed_retryable') "
-            "ORDER BY entity_id, created_at, id"
-        )
+            f"ORDER BY {key_column}, created_at, id"
+        ),
+        {"job_type": job_type},
     ).fetchall()
-    kept_entity_ids = set()
+    kept_keys = set()
     now = _now_iso()
-    for job_id, entity_id, from_status in rows:
-        if entity_id not in kept_entity_ids:
-            kept_entity_ids.add(entity_id)
+    for job_id, key_value, from_status in rows:
+        if key_value not in kept_keys:
+            kept_keys.add(key_value)
             continue
         bind.execute(
             sa.text(
@@ -74,7 +87,7 @@ def _cancel_duplicate_active_ingest_jobs() -> None:
                 "updated_at=:now, lease_until=NULL WHERE id=:job_id"
             ),
             {
-                "error_summary": MIGRATION_DUPLICATE_SUMMARY,
+                "error_summary": summary,
                 "now": now,
                 "job_id": job_id,
             },
@@ -93,12 +106,33 @@ def _cancel_duplicate_active_ingest_jobs() -> None:
         )
 
 
+def _cancel_duplicate_active_ingest_jobs() -> None:
+    _cancel_duplicate_active_jobs(
+        job_type="ingest.process",
+        key_column="entity_id",
+        summary=MIGRATION_DUPLICATE_SUMMARY,
+    )
+
+
+def _cancel_duplicate_active_review_jobs() -> None:
+    _cancel_duplicate_active_jobs(
+        job_type="review.apply",
+        key_column="review_id",
+        summary=MIGRATION_DUPLICATE_REVIEW_SUMMARY,
+    )
+
+
 def upgrade() -> None:
     op.execute(HEARTBEAT_TABLE_SQL)
     _cancel_duplicate_active_ingest_jobs()
     op.execute(ACTIVE_INGEST_INDEX_SQL)
+    op.execute(f"DROP INDEX IF EXISTS {ACTIVE_REVIEW_INDEX_NAME}")
+    _cancel_duplicate_active_review_jobs()
+    op.execute(ACTIVE_REVIEW_INDEX_SQL)
 
 
 def downgrade() -> None:
     op.execute(f"DROP INDEX IF EXISTS {ACTIVE_INGEST_INDEX_NAME}")
+    op.execute(f"DROP INDEX IF EXISTS {ACTIVE_REVIEW_INDEX_NAME}")
+    op.execute(LEGACY_ACTIVE_REVIEW_INDEX_SQL)
     op.execute("DROP TABLE IF EXISTS worker_heartbeats")

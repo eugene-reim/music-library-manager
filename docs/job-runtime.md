@@ -8,8 +8,9 @@ Alembic revision `0005_worker_runtime` revises `0004_review_workflow` and worker
 
 - `worker_heartbeats`: one row per `worker_id` with `started_at`, `heartbeat_at`, `status` (`idle`, `running` or `stopped`), `current_job_id`, `current_job_type`, `last_success_job_id`, `last_success_job_type`, `last_success_at`, `last_error_code`, `last_error_summary` and `updated_at`.
 - Unique partial index `uq_jobs_active_ingest_snapshot` on `jobs(entity_id)` where `type='ingest.process'` and `status IN ('queued', 'running', 'failed_retryable')`.
-- Migration cancels duplicate active legacy `ingest.process` rows sharing an `entity_id`, keeping the oldest and recording `error_code='migration_duplicate'` with a safe summary and `cancelled` event.
-- Downgrade drops only the table and index and leaves job rows intact.
+- Unique partial index `uq_jobs_active_review_apply` on `jobs(review_id)` where `type='review.apply'` and `status IN ('queued', 'running', 'failed_retryable')`, replacing the legacy `0004_review_workflow` definition that excluded `failed_retryable`.
+- Migration cancels duplicate active `ingest.process` rows sharing an `entity_id` and duplicate active `review.apply` rows sharing a `review_id`, keeping the oldest and recording `error_code='migration_duplicate'` with a safe summary and `cancelled` event. The worker catalog upgrade performs the same cleanup before creating its active job indexes.
+- Downgrade drops `worker_heartbeats` and the active ingest snapshot index, restores the `0004_review_workflow` active review index definition and leaves job rows intact.
 
 Only safe identifiers, timestamps, error codes and short redacted summaries are stored or exposed. Payloads, paths, tokens and raw exception text are not written to health or audit details.
 
@@ -137,4 +138,4 @@ The endpoint still returns HTTP `503` only when SQLite is unavailable, with the 
 - `worker/test_worker_loop.py`: startup recovery, main loop dispatch, heartbeat thread freshness and stopped state, snapshot idempotency and move reconciliation.
 - `worker/test_review_worker.py`: shared review retry, lease/fencing and reconciliation regression coverage.
 - `tests/backend/test_worker_health.py`: ready, busy, stale, offline, stopped, missing table and safe last-success response fields.
-- `tests/backend/test_migration_v5.py`: fresh upgrade, upgrade from worker schema v5 with duplicate legacy active ingest rows, and downgrade to `0004_review_workflow`.
+- `tests/backend/test_migration_v5.py`: fresh Alembic upgrade, upgrade from `0004_review_workflow` with duplicate active ingest and review rows, downgrade to `0004_review_workflow` with the legacy review index definition, fresh worker catalog schema v6, and opening an existing worker schema v5 database with duplicate active ingest and review rows.

@@ -324,6 +324,163 @@ class ReviewWorkerTests(unittest.TestCase):
         self.assertIsNotNone(self.db.get_override("sha-1"))
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 1)
 
+    def test_reconcile_uses_fresh_destination_when_source_and_destination_both_exist(self):
+        source = self.seed_review()
+        self.queue_job("job-both", "approve")
+        claim_review_job(self.db, worker_id="worker-a", now=STAMP)
+        existing = self.inbox / source.name
+        existing.write_bytes(b"unrelated-inbox-bytes")
+        self.db.conn.execute(
+            "UPDATE review_queue SET status='queued', revision=2, resolution_note='applying review decision' WHERE id=1"
+        )
+        intent = {
+            "step": "moving",
+            "review_id": 1,
+            "action": "approve",
+            "revision": 2,
+            "destination": source.name,
+        }
+        self.db.conn.execute(
+            "UPDATE jobs SET result_json=? WHERE id='job-both'",
+            (json.dumps(intent),),
+        )
+        self.db.conn.commit()
+        results = reconcile_review_jobs(
+            self.db, inbox_dir=self.inbox, quarantine_dir=self.quarantine, now=STAMP
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["status"], "succeeded")
+        self.assertEqual(existing.read_bytes(), b"unrelated-inbox-bytes")
+        self.assertFalse(source.exists())
+        moved = [path for path in self.inbox.iterdir() if path.name != source.name]
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(moved[0].read_bytes(), b"audio-bytes")
+        job = self.db.conn.execute("SELECT * FROM jobs WHERE id='job-both'").fetchone()
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(json.loads(job["result_json"])["inbox_path"], f"inbox/{moved[0].name}")
+        ingest = self.db.conn.execute(
+            "SELECT payload_json FROM jobs WHERE type='ingest.process'"
+        ).fetchone()
+        self.assertEqual(json.loads(ingest["payload_json"])["inbox_path"], f"inbox/{moved[0].name}")
+        review = self.db.conn.execute("SELECT * FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual((review["status"], review["revision"]), ("queued", 2))
+        self.assertIn(f"inbox/{moved[0].name}", review["resolution_note"])
+        history = self.db.conn.execute(
+            "SELECT inbox_path, outcome FROM import_history ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(history["outcome"], "review_approved")
+        self.assertEqual(history["inbox_path"], f"inbox/{moved[0].name}")
+        self.assertIsNotNone(self.db.get_override("sha-1"))
+
+    def test_reconcile_invalid_intent_marks_review_failed_and_job_terminal(self):
+        source = self.seed_review()
+        self.queue_job("job-invalid-intent", "approve")
+        claim_review_job(self.db, worker_id="worker-a", now=STAMP)
+        self.db.conn.execute(
+            "UPDATE review_queue SET status='queued', revision=2, resolution_note='applying review decision' WHERE id=1"
+        )
+        intent = {
+            "step": "moving",
+            "review_id": 1,
+            "action": "approve",
+            "revision": 2,
+            "destination": "../escape.mp3",
+        }
+        self.db.conn.execute(
+            "UPDATE jobs SET result_json=? WHERE id='job-invalid-intent'",
+            (json.dumps(intent),),
+        )
+        self.db.conn.commit()
+        results = reconcile_review_jobs(
+            self.db, inbox_dir=self.inbox, quarantine_dir=self.quarantine, now=STAMP
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["status"], "failed_terminal")
+        self.assertEqual(results[0]["error_code"], "invalid_job_payload")
+        job = self.db.conn.execute(
+            "SELECT status, error_code FROM jobs WHERE id='job-invalid-intent'"
+        ).fetchone()
+        self.assertEqual((job["status"], job["error_code"]), ("failed_terminal", "invalid_job_payload"))
+        review = self.db.conn.execute("SELECT status, revision, resolution_note FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual((review["status"], review["revision"]), ("failed", 3))
+        self.assertIn("invalid move intent", review["resolution_note"])
+        history = self.db.conn.execute(
+            "SELECT outcome, quarantined_path FROM import_history ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(history["outcome"], "review_failed")
+        self.assertFalse(str(history["quarantined_path"]).startswith("/"))
+        self.assertTrue(source.is_file())
+        self.assertEqual(list(self.inbox.iterdir()), [])
+
+    def test_unhashable_action_fails_terminally_in_process_and_reconcile(self):
+        source = self.seed_review()
+        self.queue_job("job-unhashable", "approve")
+        self.db.conn.execute(
+            "UPDATE jobs SET payload_json=? WHERE id='job-unhashable'",
+            (
+                json.dumps(
+                    {
+                        "review_id": 1,
+                        "action": ["approve"],
+                        "expected_revision": 1,
+                        "metadata": {"artist": "Artist", "title": "Song"},
+                    }
+                ),
+            ),
+        )
+        self.db.conn.commit()
+        claim_review_job(self.db, worker_id="worker-a", now=STAMP)
+        result = process_review_job(
+            self.db,
+            "job-unhashable",
+            worker_id="worker-a",
+            inbox_dir=self.inbox,
+            quarantine_dir=self.quarantine,
+            now=STAMP,
+        )
+        self.assertEqual(result["status"], "failed_terminal")
+        self.assertEqual(result["error_code"], "invalid_job_payload")
+        job = self.db.conn.execute(
+            "SELECT status, error_code FROM jobs WHERE id='job-unhashable'"
+        ).fetchone()
+        self.assertEqual((job["status"], job["error_code"]), ("failed_terminal", "invalid_job_payload"))
+
+        self.queue_job("job-unhashable-reconcile", "approve")
+        claim_review_job(self.db, worker_id="worker-b", now=STAMP)
+        self.db.conn.execute(
+            "UPDATE jobs SET payload_json=? WHERE id='job-unhashable-reconcile'",
+            (json.dumps({"review_id": 1, "action": {"approve": True}, "expected_revision": 1}),),
+        )
+        self.db.conn.execute(
+            "UPDATE jobs SET result_json=? WHERE id='job-unhashable-reconcile'",
+            (
+                json.dumps(
+                    {
+                        "step": "moving",
+                        "review_id": 1,
+                        "action": {"approve": True},
+                        "revision": 2,
+                        "destination": source.name,
+                    }
+                ),
+            ),
+        )
+        self.db.conn.execute(
+            "UPDATE review_queue SET status='queued', revision=2, resolution_note='applying review decision' WHERE id=1"
+        )
+        self.db.conn.commit()
+        results = reconcile_review_jobs(
+            self.db, inbox_dir=self.inbox, quarantine_dir=self.quarantine, now=STAMP
+        )
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["status"], "failed_terminal")
+        self.assertEqual(results[0]["error_code"], "invalid_job_payload")
+        job = self.db.conn.execute(
+            "SELECT status, error_code FROM jobs WHERE id='job-unhashable-reconcile'"
+        ).fetchone()
+        self.assertEqual((job["status"], job["error_code"]), ("failed_terminal", "invalid_job_payload"))
+        self.assertTrue(source.is_file())
+        self.assertEqual(list(self.inbox.iterdir()), [])
 
     def test_failed_history_inbox_path_is_logical_and_missing_sha_is_computed_before_move(self):
         import hashlib

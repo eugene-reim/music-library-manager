@@ -106,10 +106,17 @@ def _begin_immediate(db):
     db.conn.execute("BEGIN IMMEDIATE")
 
 
+REVIEW_ACTIONS = ("approve", "reject", "requeue")
+
+
+def _is_review_action(action):
+    return isinstance(action, str) and action in REVIEW_ACTIONS
+
+
 def _audit_action(action):
-    if action in {"approve", "reject", "requeue"}:
+    if _is_review_action(action):
         return f"review.{action}"
-    return action or "review.apply"
+    return "review.apply"
 
 
 def _review_audit(action, review_id, audit_details=None):
@@ -307,11 +314,24 @@ def _resolve_source(review, quarantine_dir):
     return quarantine_dir / raw.name
 
 
+def _reserved_review_destinations(db, job_id):
+    reserved = set()
+    for other in db.conn.execute(
+        "SELECT result_json FROM jobs WHERE type='review.apply' "
+        "AND status IN ('running', 'failed_retryable') AND id<>?",
+        (job_id,),
+    ).fetchall():
+        other_intent = _safe_json(other["result_json"], {})
+        if other_intent.get("step") == "moving" and other_intent.get("destination"):
+            reserved.add(other_intent["destination"])
+    return reserved
+
+
 def _validate_payload(payload):
     action = payload.get("action")
     review_id = payload.get("review_id")
     expected_revision = payload.get("expected_revision")
-    if action not in {"approve", "reject", "requeue"} or not isinstance(review_id, int):
+    if not _is_review_action(action) or not isinstance(review_id, int):
         return None, None, None, "Job payload is missing a valid action or review_id."
     try:
         expected_revision = int(expected_revision)
@@ -547,15 +567,7 @@ def process_review_job(
                 "Review changed before the job could be applied.",
                 action, review_id, now=current,
             )
-        reserved_names = set()
-        for other in db.conn.execute(
-            "SELECT result_json FROM jobs WHERE type='review.apply' "
-            "AND status IN ('running', 'failed_retryable') AND id<>?",
-            (job_id,),
-        ).fetchall():
-            other_intent = _safe_json(other["result_json"], {})
-            if other_intent.get("step") == "moving" and other_intent.get("destination"):
-                reserved_names.add(other_intent["destination"])
+        reserved_names = _reserved_review_destinations(db, job_id)
         destination = _unique_destination(inbox_dir, source, review_id, job_id, reserved_names)
         intent = {
             "step": "moving",
@@ -871,49 +883,180 @@ def reconcile_review_jobs(
         payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
         action = payload.get("action")
         review_id = payload.get("review_id")
+        action_valid = _is_review_action(action)
+        review_id_valid = isinstance(review_id, int) and not isinstance(review_id, bool)
         destination_name = intent.get("destination")
         if (
-            action not in {"approve", "requeue"}
-            or not isinstance(review_id, int)
-            or isinstance(review_id, bool)
+            not isinstance(action, str)
+            or action not in {"approve", "requeue"}
+            or not review_id_valid
             or not isinstance(destination_name, str)
             or not destination_name
             or Path(destination_name).name != destination_name
             or destination_name in {".", ".."}
         ):
+            summary = "Running job has invalid move intent."
+            terminal_callback = None
+            if action_valid and review_id_valid:
+                terminal_callback = _review_failed_callback(
+                    db, review_id, "invalid_job_payload", summary, current
+                )
             results.append(
                 _fail_reconciled_review(
                     db,
                     job,
                     "invalid_job_payload",
-                    "Running job has invalid move intent.",
-                    action if action in {"approve", "reject", "requeue"} else "review.apply",
-                    review_id if isinstance(review_id, int) and not isinstance(review_id, bool) else None,
+                    summary,
+                    action if action_valid else "review.apply",
+                    review_id if review_id_valid else None,
                     retryable=False,
                     now=current,
+                    terminal_callback=terminal_callback,
                 )
             )
             continue
         review_row = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
         if review_row is None:
+            summary = "Review not found during reconciliation."
             results.append(
                 _fail_reconciled_review(
                     db,
                     job,
                     "review_not_found",
-                    "Review not found during reconciliation.",
+                    summary,
                     action,
                     review_id,
                     retryable=False,
                     now=current,
+                    terminal_callback=_review_failed_callback(
+                        db, review_id, "review_not_found", summary, current
+                    ),
                 )
             )
             continue
         review = dict(review_row)
         source = _resolve_source(review, quarantine_dir)
         destination = inbox_dir / destination_name
-        if not destination.is_file():
-            if source.is_file():
+        source_exists = source.is_file()
+        destination_exists = destination.is_file()
+        if source_exists and destination_exists:
+            reserved_names = _reserved_review_destinations(db, job["id"])
+            fresh_destination = _unique_destination(
+                inbox_dir, source, review_id, job["id"], reserved_names
+            )
+            updated_intent = dict(intent)
+            updated_intent["destination"] = fresh_destination.name
+            try:
+                _begin_immediate(db)
+                current_job_row = db.conn.execute(
+                    "SELECT * FROM jobs WHERE id=?", (job["id"],)
+                ).fetchone()
+                if (
+                    current_job_row is None
+                    or current_job_row["status"] != job["status"]
+                ):
+                    db.conn.rollback()
+                    results.append(
+                        _fail_reconciled_review(
+                            db,
+                            job,
+                            "reconcile_required",
+                            "Job state changed during reconciliation.",
+                            action,
+                            review_id,
+                            retryable=True,
+                            now=current,
+                            terminal_callback=_review_failed_callback(
+                                db,
+                                review_id,
+                                "reconcile_required",
+                                "Job state changed during reconciliation.",
+                                current,
+                            ),
+                        )
+                    )
+                    continue
+                updated_intent_json = json.dumps(updated_intent, ensure_ascii=False)
+                cursor = db.conn.execute(
+                    "UPDATE jobs SET result_json=?, updated_at=? "
+                    "WHERE id=? AND status=?",
+                    (updated_intent_json, current, job["id"], job["status"]),
+                )
+                if cursor.rowcount != 1:
+                    db.conn.rollback()
+                    summary = "Job state changed during reconciliation."
+                    results.append(
+                        _fail_reconciled_review(
+                            db,
+                            job,
+                            "reconcile_required",
+                            summary,
+                            action,
+                            review_id,
+                            retryable=True,
+                            now=current,
+                            terminal_callback=_review_failed_callback(
+                                db, review_id, "reconcile_required", summary, current
+                            ),
+                        )
+                    )
+                    continue
+                db.conn.execute(
+                    "INSERT INTO job_events(job_id, event, from_status, to_status, "
+                    "details_json, created_at) VALUES(?, 'move_intent', ?, ?, ?, ?)",
+                    (
+                        job["id"],
+                        job["status"],
+                        job["status"],
+                        updated_intent_json,
+                        current,
+                    ),
+                )
+                db.conn.commit()
+            except Exception:
+                db.conn.rollback()
+                summary = "Could not update move intent during reconciliation."
+                results.append(
+                    _fail_reconciled_review(
+                        db,
+                        job,
+                        "reconcile_required",
+                        summary,
+                        action,
+                        review_id,
+                        retryable=True,
+                        now=current,
+                        terminal_callback=_review_failed_callback(
+                            db, review_id, "reconcile_required", summary, current
+                        ),
+                    )
+                )
+                continue
+            try:
+                safe_move(source, fresh_destination)
+            except Exception:
+                summary = "Could not complete file move during reconciliation."
+                results.append(
+                    _fail_reconciled_review(
+                        db,
+                        job,
+                        "move_failed",
+                        summary,
+                        action,
+                        review_id,
+                        retryable=True,
+                        now=current,
+                        terminal_callback=_review_failed_callback(
+                            db, review_id, "move_failed", summary, current
+                        ),
+                    )
+                )
+                continue
+            intent = updated_intent
+            destination_name = fresh_destination.name
+            destination = fresh_destination
+        elif not destination_exists:
+            if source_exists:
                 try:
                     safe_move(source, destination)
                 except Exception:
@@ -952,22 +1095,44 @@ def reconcile_review_jobs(
                     )
                 )
                 continue
+        if source.is_file():
+            summary = "Quarantined source still exists during reconciliation."
+            results.append(
+                _fail_reconciled_review(
+                    db,
+                    job,
+                    "reconcile_required",
+                    summary,
+                    action,
+                    review_id,
+                    retryable=True,
+                    now=current,
+                    terminal_callback=_review_failed_callback(
+                        db, review_id, "reconcile_required", summary, current
+                    ),
+                )
+            )
+            continue
         worker_id = job.get("worker_id") or "worker"
         try:
             _begin_immediate(db)
             current_review = db.conn.execute("SELECT * FROM review_queue WHERE id=?", (review_id,)).fetchone()
             if current_review is None or current_review["status"] != "queued":
                 db.conn.rollback()
+                summary = "Review state conflict during reconciliation."
                 results.append(
                     _fail_reconciled_review(
                         db,
                         job,
                         "review_state_conflict",
-                        "Review state conflict during reconciliation.",
+                        summary,
                         action,
                         review_id,
                         retryable=False,
                         now=current,
+                        terminal_callback=_review_failed_callback(
+                            db, review_id, "review_state_conflict", summary, current
+                        ),
                     )
                 )
                 continue

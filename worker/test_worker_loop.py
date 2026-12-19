@@ -500,6 +500,61 @@ class WorkerLoopIngestTests(WorkerLoopTestsBase):
         )
         self.assertEqual([p for p in self.library.rglob("*.flac")], [library_file])
 
+    def test_post_move_failure_exhausts_attempts_terminal_with_source_preserved(self):
+        self._register()
+        self._patch("musicbrainz_lookup", return_value=[make_candidate()])
+        job_id = self._issue_job(self.path)
+        self.db.conn.execute("UPDATE jobs SET max_attempts=2 WHERE id=?", (job_id,))
+        self.db.conn.commit()
+        library_file = self.library / "Artist/2020 - Album/01 Song.flac"
+        with mock.patch.object(
+            self.db, "record_import", side_effect=RuntimeError("boom after move")
+        ):
+            first = self._run(ready_paths=[], now=STAMP)
+            self.assertEqual(first["processed"][0]["status"], "failed_retryable")
+            job = self._job(job_id)
+            self.assertEqual(job["status"], "failed_retryable")
+            self.assertEqual(job["attempt_count"], 1)
+            self.assertEqual(job["next_run_at"], STAMP)
+
+            second = self._run(ready_paths=[], now=_after(1))
+            self.assertEqual(len(second["ingest_reconciled"]), 1)
+            self.assertEqual(second["ingest_reconciled"][0]["action"], "rolled_back")
+            self.assertEqual(second["processed"][0]["status"], "failed_terminal")
+            self.assertEqual(second["processed"][0]["error_code"], "internal_error")
+
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_terminal")
+        self.assertEqual(job["error_code"], "internal_error")
+        self.assertEqual(job["attempt_count"], 2)
+        self.assertIsNone(job["next_run_at"])
+        self.assertEqual(job["finished_at"], _after(1))
+        preserved = [path for path in (self.path, library_file) if path.is_file()]
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0].read_bytes(), b"audio-bytes")
+        attempts = [
+            (row["attempt_number"], row["status"], row["error_code"])
+            for row in self.db.conn.execute(
+                "SELECT attempt_number, status, error_code FROM job_attempts "
+                "WHERE job_id=? ORDER BY id",
+                (job_id,),
+            ).fetchall()
+        ]
+        self.assertEqual(
+            attempts,
+            [
+                (1, "failed_retryable", "internal_error"),
+                (2, "failed_terminal", "internal_error"),
+            ],
+        )
+        later = self._run(ready_paths=[], now=_after(2))
+        self.assertEqual(later["processed"], [])
+        self.assertEqual(later["ingest_reconciled"], [])
+        self.assertEqual(self._job(job_id)["status"], "failed_terminal")
+        self.assertEqual(
+            self.db.conn.execute("SELECT COUNT(*) FROM recordings").fetchone()[0], 0
+        )
+
     def test_catalog_import_committed_before_history_crash_reconciles_as_success(self):
         self._register()
         job_id = self._issue_job(self.path)
@@ -1093,8 +1148,9 @@ class WorkerLoopRecoveryTests(WorkerLoopTestsBase):
         self.assertEqual(second[0]["status"], "failed_retryable")
         job = self._job(job_id)
         self.assertEqual(job["status"], "failed_retryable")
-        self.assertEqual(job["next_run_at"], _after(35))
+        self.assertEqual(job["next_run_at"], _after(65))
         self.assertGreater(job["next_run_at"], first_next)
+        self.assertEqual(job["attempt_count"], 2)
         self.assertEqual(
             self.db.conn.execute(
                 "SELECT COUNT(*) FROM audit_events WHERE job_id=?", (job_id,)
@@ -1107,15 +1163,114 @@ class WorkerLoopRecoveryTests(WorkerLoopTestsBase):
             ).fetchone()[0],
             events_before + 1,
         )
-        attempt = self.db.conn.execute(
-            "SELECT * FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
-            (job_id,),
-        ).fetchone()
-        self.assertEqual(attempt["status"], "failed_retryable")
-        self.assertEqual(attempt["error_code"], "move_failed")
-        self.assertEqual(attempt["error_summary"], "Could not roll back ingest move to inbox.")
+        attempts = [
+            (row["attempt_number"], row["status"], row["error_code"], row["error_summary"])
+            for row in self.db.conn.execute(
+                "SELECT attempt_number, status, error_code, error_summary FROM job_attempts "
+                "WHERE job_id=? ORDER BY id",
+                (job_id,),
+            ).fetchall()
+        ]
+        self.assertEqual(
+            attempts,
+            [
+                (1, "failed_retryable", "move_failed", "Could not roll back ingest move to inbox."),
+                (2, "failed_retryable", "move_failed", "Could not roll back ingest move to inbox."),
+            ],
+        )
         self.assertTrue(destination.is_file())
         self.assertFalse(self.path.exists())
+
+    def test_persistent_rollback_failure_exhausts_attempts_terminal_and_preserves_destination(self):
+        self._register()
+        job_id = self._issue_job(self.path)
+        self.assertIsNotNone(
+            job_runtime.claim_next_job(self.db, "worker-a", lease_seconds=60, now=STAMP)
+        )
+        self.db.conn.execute("UPDATE jobs SET max_attempts=2 WHERE id=?", (job_id,))
+        destination = self.library / "Artist/2020 - Album/01 Song.flac"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(self.path.read_bytes())
+        self.path.unlink()
+        logical = f"inbox/{self.path.name}"
+        job_runtime.record_move_intent(
+            self.db,
+            job_id,
+            "worker-a",
+            {
+                "step": "moving",
+                "source": logical,
+                "inbox_path": logical,
+                "destination": "library/Artist/2020 - Album/01 Song.flac",
+                "kind": "library",
+                "outcome": "imported",
+            },
+            now=STAMP,
+        )
+        self.db.conn.commit()
+        with mock.patch.object(job_runtime.random, "random", return_value=0.0):
+            with mock.patch.object(
+                watch_inbox, "safe_move", side_effect=OSError("disk full")
+            ):
+                first = watch_inbox.reconcile_ingest_moves(
+                    self.db,
+                    inbox_root=self.inbox,
+                    library_root=self.library,
+                    quarantine_root=self.quarantine,
+                    now=STAMP,
+                    only_due=False,
+                )
+                self.assertEqual(first[0]["status"], "failed_retryable")
+                job = self._job(job_id)
+                self.assertEqual((job["status"], job["attempt_count"]), ("failed_retryable", 1))
+                self.assertEqual(job["next_run_at"], _after(30))
+
+                second = watch_inbox.reconcile_ingest_moves(
+                    self.db,
+                    inbox_root=self.inbox,
+                    library_root=self.library,
+                    quarantine_root=self.quarantine,
+                    now=_after(30),
+                    only_due=True,
+                )
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]["status"], "failed_terminal")
+        self.assertEqual(second[0]["error_code"], "move_failed")
+        job = self._job(job_id)
+        self.assertEqual(job["status"], "failed_terminal")
+        self.assertEqual((job["error_code"], job["attempt_count"]), ("move_failed", 2))
+        self.assertIsNone(job["next_run_at"])
+        self.assertEqual(job["finished_at"], _after(30))
+        attempts = [
+            (row["attempt_number"], row["status"], row["error_code"])
+            for row in self.db.conn.execute(
+                "SELECT attempt_number, status, error_code FROM job_attempts "
+                "WHERE job_id=? ORDER BY id",
+                (job_id,),
+            ).fetchall()
+        ]
+        self.assertEqual(
+            attempts,
+            [
+                (1, "failed_retryable", "move_failed"),
+                (2, "failed_terminal", "move_failed"),
+            ],
+        )
+        self.assertTrue(destination.is_file())
+        self.assertEqual(destination.read_bytes(), b"audio-bytes")
+        self.assertFalse(self.path.exists())
+        with mock.patch.object(watch_inbox, "safe_move") as move:
+            later = watch_inbox.reconcile_ingest_moves(
+                self.db,
+                inbox_root=self.inbox,
+                library_root=self.library,
+                quarantine_root=self.quarantine,
+                now=_after(100),
+                only_due=False,
+            )
+        self.assertEqual(later, [])
+        move.assert_not_called()
+        self.assertEqual(self._job(job_id)["status"], "failed_terminal")
 
     def test_quarantine_rollback_failure_keeps_reason_file_until_move_succeeds(self):
         self._register()

@@ -334,7 +334,7 @@ def select_musicbrainz_candidate(recordings, title, artist, duration, album=None
     return {"recording": recording, "release": release}
 
 
-SCHEMA = """
+SCHEMA_TABLES = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -551,10 +551,6 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_type_status ON jobs(type, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_review ON jobs(review_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(lease_until);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_review_apply ON jobs(review_id)
-    WHERE type='review.apply' AND status IN ('queued', 'running');
-CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_active_ingest_snapshot ON jobs(entity_id)
-    WHERE type='ingest.process' AND status IN ('queued', 'running', 'failed_retryable');
 CREATE TABLE IF NOT EXISTS job_attempts (
     id INTEGER PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -622,6 +618,30 @@ CREATE TABLE IF NOT EXISTS worker_heartbeats (
     updated_at TEXT NOT NULL
 );
 """
+
+ACTIVE_REVIEW_INDEX_NAME = "uq_jobs_active_review_apply"
+ACTIVE_INGEST_INDEX_NAME = "uq_jobs_active_ingest_snapshot"
+MIGRATION_DUPLICATE_INGEST_SUMMARY = "duplicate active ingest job cancelled during migration"
+MIGRATION_DUPLICATE_REVIEW_SUMMARY = "duplicate active review job cancelled during migration"
+
+ACTIVE_REVIEW_INDEX_SQL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_REVIEW_INDEX_NAME} "
+    "ON jobs(review_id) "
+    "WHERE type='review.apply' AND status IN ('queued', 'running', 'failed_retryable')"
+)
+ACTIVE_INGEST_INDEX_SQL = (
+    f"CREATE UNIQUE INDEX IF NOT EXISTS {ACTIVE_INGEST_INDEX_NAME} "
+    "ON jobs(entity_id) "
+    "WHERE type='ingest.process' AND status IN ('queued', 'running', 'failed_retryable')"
+)
+SCHEMA = (
+    SCHEMA_TABLES
+    + "\n"
+    + ACTIVE_REVIEW_INDEX_SQL
+    + ";\n"
+    + ACTIVE_INGEST_INDEX_SQL
+    + ";\n"
+)
 
 YANDEX_PLAYLIST_SCHEMA = """
 CREATE TABLE IF NOT EXISTS yandex_playlists (
@@ -711,6 +731,22 @@ CREATE INDEX IF NOT EXISTS idx_yandex_playlist_acquisitions_status
 """
 
 
+def _active_job_index_matches(conn, name, column, job_type):
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+        (name,),
+    ).fetchone()
+    if row is None:
+        return False
+    definition = " ".join(str(row["sql"] or "").lower().split())
+    return (
+        "unique" in definition
+        and f"on jobs({column})" in definition
+        and f"type='{job_type}'" in definition
+        and "status in ('queued', 'running', 'failed_retryable')" in definition
+    )
+
+
 class CatalogDB:
     def __init__(self, path):
         self.path = str(path)
@@ -718,9 +754,64 @@ class CatalogDB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
         self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(SCHEMA)
+        self.conn.executescript(SCHEMA_TABLES)
+        self._ensure_active_job_indexes()
         self.migrate()
         self.conn.commit()
+
+    def _cancel_duplicate_active_jobs(self, *, job_type, key_column, summary):
+        rows = self.conn.execute(
+            f"SELECT id, {key_column} AS subject, status FROM jobs "
+            f"WHERE type=? AND {key_column} IS NOT NULL "
+            "AND status IN ('queued', 'running', 'failed_retryable') "
+            f"ORDER BY {key_column}, created_at, id",
+            (job_type,),
+        ).fetchall()
+        kept = set()
+        stamp = now_iso()
+        for row in rows:
+            subject = row["subject"]
+            if subject not in kept:
+                kept.add(subject)
+                continue
+            self.conn.execute(
+                "UPDATE jobs SET status='cancelled', error_code='migration_duplicate', "
+                "error_summary=?, finished_at=COALESCE(finished_at, ?), updated_at=?, "
+                "lease_until=NULL WHERE id=?",
+                (summary, stamp, stamp, row["id"]),
+            )
+            self.conn.execute(
+                "INSERT INTO job_events(job_id, event, from_status, to_status, "
+                "details_json, created_at) VALUES(?, 'cancelled', ?, 'cancelled', ?, ?)",
+                (
+                    row["id"],
+                    row["status"],
+                    json.dumps({"error_code": "migration_duplicate"}),
+                    stamp,
+                ),
+            )
+
+    def _ensure_active_job_indexes(self):
+        if not _active_job_index_matches(
+            self.conn, ACTIVE_REVIEW_INDEX_NAME, "review_id", "review.apply"
+        ):
+            self.conn.execute(f"DROP INDEX IF EXISTS {ACTIVE_REVIEW_INDEX_NAME}")
+            self._cancel_duplicate_active_jobs(
+                job_type="review.apply",
+                key_column="review_id",
+                summary=MIGRATION_DUPLICATE_REVIEW_SUMMARY,
+            )
+            self.conn.execute(ACTIVE_REVIEW_INDEX_SQL)
+        if not _active_job_index_matches(
+            self.conn, ACTIVE_INGEST_INDEX_NAME, "entity_id", "ingest.process"
+        ):
+            self.conn.execute(f"DROP INDEX IF EXISTS {ACTIVE_INGEST_INDEX_NAME}")
+            self._cancel_duplicate_active_jobs(
+                job_type="ingest.process",
+                key_column="entity_id",
+                summary=MIGRATION_DUPLICATE_INGEST_SUMMARY,
+            )
+            self.conn.execute(ACTIVE_INGEST_INDEX_SQL)
 
     def _schema_version(self):
         row = self.conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
