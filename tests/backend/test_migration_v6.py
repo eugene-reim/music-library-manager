@@ -64,7 +64,7 @@ def test_fresh_upgrade_head_creates_favorites_snapshot_schema(tmp_path):
     assert "idx_sync_run_favorites" in indexes
     connection = sqlite3.connect(database_path)
     try:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_yandex_matching"
     finally:
         connection.close()
 
@@ -127,7 +127,7 @@ def test_upgrade_from_0005_preserves_sync_rows_and_enforces_active_favorites(tmp
             (STAMP, STAMP),
         )
         connection.commit()
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_yandex_matching"
     finally:
         connection.close()
 
@@ -168,8 +168,8 @@ def test_worker_catalog_upgrade_from_v6_adds_sync_columns_and_preserves_rows(tmp
     database_path = tmp_path / "worker-v6.sqlite3"
     db = CatalogDB(database_path)
     try:
-        assert SCHEMA_VERSION == 7
-        assert db._schema_version() == 7
+        assert SCHEMA_VERSION == 8
+        assert db._schema_version() == 8
         assert {"sync_run", "sync_item"}.issubset(
             {row[0] for row in db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         )
@@ -197,7 +197,7 @@ def test_worker_catalog_upgrade_from_v6_adds_sync_columns_and_preserves_rows(tmp
 
     migrated = CatalogDB(database_path)
     try:
-        assert migrated._schema_version() == 7
+        assert migrated._schema_version() == 8
         assert {"trigger_type", "diff_json"}.issubset(columns(database_path, "sync_run"))
         assert "uq_sync_run_active_favorites" in index_sql(database_path)
         assert "idx_sync_run_favorites" in index_sql(database_path)
@@ -222,7 +222,7 @@ def test_worker_catalog_creates_missing_sync_tables_for_old_v6_database(tmp_path
 
     db = CatalogDB(database_path)
     try:
-        assert db._schema_version() == 7
+        assert db._schema_version() == 8
         assert {"sync_run", "sync_item"}.issubset(
             {row[0] for row in db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         )
