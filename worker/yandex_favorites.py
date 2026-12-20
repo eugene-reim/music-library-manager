@@ -278,18 +278,25 @@ def _insert_favorite_item(
     last_seen_at: Optional[str],
     removed_at: Optional[str],
     stamp: str,
+    match_confidence: Optional[str] = None,
+    match_reason_code: Optional[str] = None,
+    match_evidence_json: str = "{}",
+    matched_at: Optional[str] = None,
+    match_invalidated_at: Optional[str] = None,
 ) -> None:
     conn.execute(
         """INSERT INTO sync_item(
                run_id, connection_id, playlist_uuid, track_id, recording_id, file_id,
                status, title, artists_json, album, duration_ms, album_id, isrc,
                position, available, first_seen_at, last_seen_at, removed_at,
-               metadata_hash, created_at, updated_at
+               metadata_hash, created_at, updated_at, match_confidence,
+               match_reason_code, match_evidence_json, matched_at, match_invalidated_at
            ) VALUES(
                :run_id, :connection_id, NULL, :track_id, :recording_id, :file_id,
                :status, :title, :artists_json, :album, :duration_ms, :album_id, :isrc,
                :position, :available, :first_seen_at, :last_seen_at, :removed_at,
-               :metadata_hash, :created_at, :updated_at
+               :metadata_hash, :created_at, :updated_at, :match_confidence,
+               :match_reason_code, :match_evidence_json, :matched_at, :match_invalidated_at
            )""",
         {
             "run_id": run_id,
@@ -312,6 +319,11 @@ def _insert_favorite_item(
             "metadata_hash": metadata_hash,
             "created_at": stamp,
             "updated_at": stamp,
+            "match_confidence": match_confidence,
+            "match_reason_code": match_reason_code,
+            "match_evidence_json": match_evidence_json,
+            "matched_at": matched_at,
+            "match_invalidated_at": match_invalidated_at,
         },
     )
 
@@ -523,6 +535,11 @@ def refresh_favorites(
             metadata = item["metadata"]
             metadata_hash = item["metadata_hash"]
             previous_row = previous_by_id.get(track_id)
+            match_confidence = None
+            match_reason_code = None
+            match_evidence_json = "{}"
+            matched_at = None
+            match_invalidated_at = None
             if previous_row is None:
                 status = "missing"
                 recording_id = None
@@ -535,6 +552,11 @@ def refresh_favorites(
                 status = str(previous_row["status"])
                 recording_id = previous_row["recording_id"]
                 file_id = previous_row["file_id"]
+                match_confidence = previous_row["match_confidence"]
+                match_reason_code = previous_row["match_reason_code"]
+                match_evidence_json = previous_row["match_evidence_json"] or "{}"
+                matched_at = previous_row["matched_at"]
+                match_invalidated_at = previous_row["match_invalidated_at"]
                 first_seen_at = (
                     previous_row["first_seen_at"]
                     or first_seen_history.get(track_id)
@@ -565,6 +587,11 @@ def refresh_favorites(
                 last_seen_at=current_stamp,
                 removed_at=None,
                 stamp=current_stamp,
+                match_confidence=match_confidence,
+                match_reason_code=match_reason_code,
+                match_evidence_json=match_evidence_json,
+                matched_at=matched_at,
+                match_invalidated_at=match_invalidated_at,
             )
 
         for previous_row in previous_rows:
@@ -589,6 +616,11 @@ def refresh_favorites(
                 last_seen_at=previous_row["last_seen_at"],
                 removed_at=current_stamp,
                 stamp=current_stamp,
+                match_confidence=previous_row["match_confidence"],
+                match_reason_code=previous_row["match_reason_code"],
+                match_evidence_json=previous_row["match_evidence_json"] or "{}",
+                matched_at=previous_row["matched_at"],
+                match_invalidated_at=previous_row["match_invalidated_at"],
             )
 
         counts = {

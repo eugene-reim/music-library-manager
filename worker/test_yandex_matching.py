@@ -1,0 +1,669 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from catalog_core import CatalogDB, classify_version, make_version_key, norm_text
+from yandex_favorites import refresh_favorites
+from yandex_matching import match_favorites
+from yandex_music_client import Track
+
+NOW1 = "2026-01-01T00:00:00+00:00"
+NOW2 = "2026-01-01T01:00:00+00:00"
+NOW3 = "2026-01-01T02:00:00+00:00"
+
+
+class FakeFavoritesClient:
+    def __init__(self, tracks):
+        self.tracks = list(tracks)
+
+    def fetch_favorite_tracks(self):
+        return list(self.tracks)
+
+
+def make_track(
+    track_id,
+    title="Song",
+    artists=("Artist",),
+    album="Album",
+    album_id="201",
+    duration_ms=200000,
+    available=True,
+    isrc=None,
+):
+    return Track(
+        track_id=track_id,
+        title=title,
+        artists=tuple(artists),
+        album=album,
+        album_id=album_id,
+        duration_ms=duration_ms,
+        available=available,
+        isrc=isrc,
+    )
+
+
+class FavoritesMatchingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db = CatalogDB(self.root / "catalog.sqlite3")
+        self.addCleanup(self.db.close)
+
+    def rows(self, query, params=()):
+        return [dict(row) for row in self.db.conn.execute(query, params).fetchall()]
+
+    def artist_id(self, name):
+        key = norm_text(name)
+        row = self.db.conn.execute(
+            "SELECT id FROM artists WHERE name_key=?",
+            (key,),
+        ).fetchone()
+        if row is not None:
+            return row["id"]
+        cursor = self.db.conn.execute(
+            "INSERT INTO artists(name, name_key, created_at) VALUES(?,?,?)",
+            (name, key, NOW1),
+        )
+        return cursor.lastrowid
+
+    def seed_local(
+        self,
+        recording_id,
+        file_id,
+        *,
+        title,
+        artists,
+        version_type=None,
+        version_flags=None,
+        duration_sec=200.0,
+        isrc=None,
+        fingerprint=None,
+    ):
+        classified = classify_version(title)
+        effective_type = version_type or classified["version_type"]
+        effective_flags = sorted(
+            version_flags if version_flags is not None else classified["flags"]
+        )
+        base_title = classified["base_title"]
+        version = {
+            "base_title": base_title,
+            "version_type": effective_type,
+            "flags": effective_flags,
+        }
+        metadata = {
+            "artists": [
+                {"name": name, "role": "primary"}
+                for name in artists
+            ]
+        }
+        version_key = make_version_key(metadata, version) if artists else f"version-{recording_id}"
+        self.db.conn.execute(
+            "INSERT INTO works(id, work_key, canonical_title, created_at) VALUES(?,?,?,?)",
+            (recording_id, f"work-{recording_id}", base_title, NOW1),
+        )
+        self.db.conn.execute(
+            "INSERT INTO recordings(id, work_id, title, base_title, version_type, version_flags, "
+            "version_key, musicbrainz_id, isrc, duration, confidence, created_at) "
+            "VALUES(?,?,?,?,?,?,?,NULL,?,?,?,?)",
+            (
+                recording_id,
+                recording_id,
+                title,
+                base_title,
+                effective_type,
+                json.dumps(effective_flags),
+                version_key,
+                isrc,
+                duration_sec,
+                "test",
+                NOW1,
+            ),
+        )
+        for position, name in enumerate(artists):
+            self.db.conn.execute(
+                "INSERT INTO recording_artists(recording_id, artist_id, role, position) "
+                "VALUES(?,?,?,?)",
+                (recording_id, self.artist_id(name), "primary", position),
+            )
+        relative_path = f"Artist/Album/{file_id}.flac"
+        local_path = self.root / relative_path
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        if not local_path.exists():
+            local_path.write_bytes(f"audio-bytes-{file_id}".encode("utf-8"))
+        raw_fingerprint = fingerprint or (b"\x01\x02\x03\x04" * 16)
+        self.db.conn.execute(
+            "INSERT INTO files(id, recording_id, release_id, path, source_path, sha256, "
+            "fingerprint, fingerprint_algorithm, codec, bitrate, sample_rate, bit_depth, "
+            "duration, quality_rank, lossless, quality_label, status, source_type, source_url, imported_at) "
+            "VALUES(?,?,NULL,?,?,?,?,2,'flac',NULL,44100,16,?,2,1,'lossless_16_or_unknown',"
+            "'active',NULL,NULL,?)",
+            (
+                file_id,
+                recording_id,
+                relative_path,
+                relative_path,
+                f"sha-{file_id}",
+                raw_fingerprint,
+                duration_sec,
+                NOW1,
+            ),
+        )
+        self.db.conn.commit()
+        return local_path
+
+    def seed_snapshot(
+        self,
+        run_id,
+        tracks,
+        *,
+        connection_id="default",
+        status="succeeded",
+        playlist_uuid=None,
+        started_at=NOW1,
+        finished_at=NOW1,
+        trigger_type="manual",
+    ):
+        counts = {
+            "added": len(tracks),
+            "removed": 0,
+            "re_added": 0,
+            "renamed": 0,
+            "active": len(tracks),
+            "matched": sum(1 for item in tracks if item.get("status") == "present"),
+            "missing": sum(1 for item in tracks if item.get("status", "missing") == "missing"),
+            "uncertain": sum(
+                1 for item in tracks if item.get("status") == "uncertain_match"
+            ),
+        }
+        diff = {
+            "run_id": run_id,
+            "connection_id": connection_id,
+            "trigger_type": trigger_type,
+            "status": status,
+            "snapshot_hash": "test-snapshot",
+            "counts": counts,
+            "added": [],
+            "removed": [],
+            "re_added": [],
+            "renamed": [],
+        }
+        self.db.conn.execute(
+            "INSERT INTO sync_run(id, connection_id, playlist_uuid, status, started_at, "
+            "heartbeat_at, finished_at, added_count, removed_count, matched_count, "
+            "missing_count, uncertain_count, created_at, trigger_type, diff_json) "
+            "VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)",
+            (
+                run_id,
+                connection_id,
+                playlist_uuid,
+                status,
+                started_at,
+                finished_at,
+                finished_at if status != "running" else None,
+                len(tracks),
+                counts["matched"],
+                counts["missing"],
+                counts["uncertain"],
+                started_at,
+                trigger_type,
+                json.dumps(diff),
+            ),
+        )
+        for position, item in enumerate(tracks):
+            artists = list(item.get("artists", ["Artist"]))
+            metadata = {
+                "title": item.get("title", "Song"),
+                "artists": artists,
+                "album": item.get("album", "Album"),
+                "duration_ms": item.get("duration_ms", 200000),
+                "album_id": item.get("album_id", "201"),
+                "isrc": item.get("isrc"),
+                "available": item.get("available", True),
+            }
+            metadata_hash = hashlib.sha256(
+                json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            self.db.conn.execute(
+                "INSERT INTO sync_item(run_id, connection_id, playlist_uuid, track_id, recording_id, "
+                "file_id, status, title, artists_json, album, duration_ms, album_id, isrc, position, "
+                "available, first_seen_at, last_seen_at, metadata_hash, created_at, updated_at, "
+                "match_confidence, match_reason_code, match_evidence_json, matched_at, match_invalidated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    connection_id,
+                    playlist_uuid,
+                    item["track_id"],
+                    item.get("recording_id"),
+                    item.get("file_id"),
+                    item.get("status", "missing"),
+                    metadata["title"],
+                    json.dumps(artists, ensure_ascii=False),
+                    metadata["album"],
+                    metadata["duration_ms"],
+                    metadata["album_id"],
+                    metadata["isrc"],
+                    position,
+                    1 if metadata["available"] else 0,
+                    NOW1,
+                    NOW1,
+                    metadata_hash,
+                    NOW1,
+                    NOW1,
+                    item.get("match_confidence"),
+                    item.get("match_reason_code"),
+                    item.get("match_evidence_json", "{}"),
+                    item.get("matched_at"),
+                    item.get("match_invalidated_at"),
+                ),
+            )
+        self.db.conn.commit()
+
+    def test_exact_metadata_duration_match_sets_present_evidence_and_counters(self):
+        local_path = self.seed_local(
+            1,
+            1,
+            title="Song A",
+            artists=["Artist A", "Artist B"],
+            duration_sec=200.0,
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Song A",
+                "artists": ["Artist A", "Artist B"],
+                "duration_ms": 200500,
+            }],
+        )
+        local_bytes = local_path.read_bytes()
+        recordings_before = self.rows("SELECT * FROM recordings ORDER BY id")
+        files_before = self.rows("SELECT * FROM files ORDER BY id")
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result, {
+            "run_id": "sync_run",
+            "connection_id": "default",
+            "processed": 1,
+            "present": 1,
+            "missing": 0,
+            "uncertain": 0,
+            "reviews_created": 0,
+            "reviews_updated": 0,
+            "reviews_resolved": 0,
+            "invalidated_skipped": 0,
+        })
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual(item["recording_id"], 1)
+        self.assertEqual(item["file_id"], 1)
+        self.assertEqual(item["match_confidence"], "high")
+        self.assertEqual(item["match_reason_code"], "metadata_exact")
+        self.assertEqual(item["matched_at"], NOW2)
+        self.assertIsNone(item["match_invalidated_at"])
+        evidence = json.loads(item["match_evidence_json"])
+        self.assertEqual(set(evidence), {"track", "signals", "candidates", "selected", "review_reason"})
+        self.assertEqual(evidence["selected"], {"recording_id": 1, "file_id": 1})
+        self.assertEqual(evidence["signals"]["duration_delta_ms"], 500)
+        self.assertTrue(evidence["signals"]["metadata"]["title_match"])
+        self.assertNotIn("1.flac", item["match_evidence_json"])
+        self.assertNotIn(str(self.root), item["match_evidence_json"])
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE connection_id='default' AND track_id='101:201'")[0]
+        self.assertEqual(state["status"], "present")
+        self.assertEqual(state["recording_id"], 1)
+        self.assertEqual(state["file_id"], 1)
+        self.assertEqual(state["match_confidence"], "high")
+        self.assertEqual(state["match_reason_code"], "metadata_exact")
+        self.assertEqual(state["match_evidence_json"], item["match_evidence_json"])
+        self.assertEqual(state["revision"], 1)
+        self.assertEqual(state["last_run_id"], "sync_run")
+        run = self.rows("SELECT * FROM sync_run WHERE id='sync_run'")[0]
+        self.assertEqual((run["matched_count"], run["missing_count"], run["uncertain_count"]), (1, 0, 0))
+        diff_counts = json.loads(run["diff_json"])["counts"]
+        self.assertEqual(diff_counts["matched"], 1)
+        self.assertEqual(diff_counts["missing"], 0)
+        self.assertEqual(diff_counts["uncertain"], 0)
+        self.assertEqual(diff_counts["added"], 1)
+        self.assertEqual(diff_counts["removed"], 0)
+        self.assertEqual(local_path.read_bytes(), local_bytes)
+        self.assertEqual(self.rows("SELECT * FROM recordings ORDER BY id"), recordings_before)
+        self.assertEqual(self.rows("SELECT * FROM files ORDER BY id"), files_before)
+
+    def test_isrc_exact_conflict_and_no_candidate(self):
+        self.seed_local(
+            1,
+            1,
+            title="Localized Title",
+            artists=["Artist"],
+            duration_sec=200.0,
+            isrc="us-abc-12345",
+        )
+        self.seed_local(
+            2,
+            2,
+            title="Conflict Song",
+            artists=["Artist"],
+            duration_sec=200.0,
+            isrc="US-YYY-00002",
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [
+                {
+                    "track_id": "101:201",
+                    "title": "Original Title",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                    "isrc": "USABC12345",
+                },
+                {
+                    "track_id": "102:202",
+                    "title": "Conflict Song",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                    "isrc": "US-XXX-00001",
+                },
+                {
+                    "track_id": "103:203",
+                    "title": "Unknown Song",
+                    "artists": ["Nobody"],
+                    "duration_ms": 180000,
+                },
+            ],
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual((result["processed"], result["present"], result["missing"], result["uncertain"]), (3, 1, 1, 1))
+        items = {
+            row["track_id"]: row
+            for row in self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")
+        }
+        isrc_item = items["101:201"]
+        self.assertEqual(isrc_item["status"], "present")
+        self.assertEqual((isrc_item["recording_id"], isrc_item["file_id"]), (1, 1))
+        self.assertEqual(isrc_item["match_confidence"], "high")
+        self.assertEqual(isrc_item["match_reason_code"], "isrc_exact")
+        conflict = items["102:202"]
+        self.assertEqual(conflict["status"], "uncertain_match")
+        self.assertIsNone(conflict["recording_id"])
+        self.assertIsNone(conflict["file_id"])
+        self.assertEqual(conflict["match_confidence"], "low")
+        self.assertEqual(conflict["match_reason_code"], "isrc_conflict")
+        missing = items["103:203"]
+        self.assertEqual(missing["status"], "missing")
+        self.assertEqual(missing["match_confidence"], "none")
+        self.assertEqual(missing["match_reason_code"], "no_local_candidate")
+        self.assertEqual(missing["match_evidence_json"], json.dumps(
+            json.loads(missing["match_evidence_json"]),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ))
+
+    def test_plausible_candidate_with_missing_or_bad_duration_enters_review(self):
+        self.seed_local(
+            1,
+            1,
+            title="Missing Duration",
+            artists=["Artist"],
+            duration_sec=200.0,
+        )
+        self.seed_local(
+            2,
+            2,
+            title="Wrong Duration",
+            artists=["Artist"],
+            duration_sec=200.0,
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [
+                {
+                    "track_id": "101:201",
+                    "title": "Missing Duration",
+                    "artists": ["Artist"],
+                    "duration_ms": None,
+                },
+                {
+                    "track_id": "102:202",
+                    "title": "Wrong Duration",
+                    "artists": ["Artist"],
+                    "duration_ms": 205000,
+                },
+            ],
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual((result["present"], result["uncertain"], result["missing"]), (0, 2, 0))
+        items = {
+            row["track_id"]: row
+            for row in self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")
+        }
+        for track_id, reason in (
+            ("101:201", "duration_unavailable"),
+            ("102:202", "duration_mismatch"),
+        ):
+            item = items[track_id]
+            self.assertEqual(item["status"], "uncertain_match")
+            self.assertEqual(item["match_confidence"], "low")
+            self.assertEqual(item["match_reason_code"], reason)
+            self.assertIsNone(item["recording_id"])
+            self.assertIsNone(item["file_id"])
+            self.assertIsNone(item["matched_at"])
+
+    def test_source_unavailable_rows_are_skipped(self):
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Unavailable",
+                "artists": ["Artist"],
+                "status": "source_unavailable",
+                "match_confidence": "low",
+                "match_reason_code": "source_missing",
+                "match_evidence_json": '{"kept":true}',
+            }],
+        )
+        before = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'"), before)
+
+    def test_latest_run_and_validation(self):
+        self.seed_snapshot("sync_failed", [], status="failed", finished_at=NOW2)
+        self.seed_snapshot("sync_good", [{
+            "track_id": "101:201",
+            "title": "Song",
+            "artists": ["Artist"],
+            "duration_ms": 200000,
+        }], finished_at=NOW1)
+        self.seed_snapshot(
+            "sync_playlist",
+            [{
+                "track_id": "999:999",
+                "title": "Playlist",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            playlist_uuid="pl-1",
+            finished_at=NOW3,
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["run_id"], "sync_good")
+        self.assertEqual(result["missing"], 1)
+        for kwargs in (
+            {"connection_id": "../bad"},
+            {"run_id": "sync_failed"},
+            {"run_id": "sync_playlist"},
+            {"run_id": "unknown"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    match_favorites(self.db, now=NOW2, **kwargs)
+
+    def test_remix_and_same_title_collisions_enter_review(self):
+        self.seed_local(1, 1, title="Song", artists=["Artist"])
+        self.seed_local(2, 2, title="Track X", artists=["Artist"])
+        self.seed_local(3, 3, title="Track X (Remix)", artists=["Artist"])
+        self.seed_local(4, 4, title="Collision", artists=["Artist"])
+        self.seed_local(5, 5, title="Collision", artists=["Artist"])
+        self.seed_local(6, 6, title="Overlap", artists=["Artist A"])
+        self.seed_local(7, 7, title="NoArtistSong", artists=["Some Artist"])
+        self.seed_snapshot(
+            "sync_run",
+            [
+                {
+                    "track_id": "101:201",
+                    "title": "Song (Remix)",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+                {
+                    "track_id": "102:202",
+                    "title": "Track X (Remix)",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+                {
+                    "track_id": "103:203",
+                    "title": "Collision",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+                {
+                    "track_id": "104:204",
+                    "title": "Overlap",
+                    "artists": ["Artist A", "Artist B"],
+                    "duration_ms": 200000,
+                },
+                {
+                    "track_id": "105:205",
+                    "title": "NoArtistSong",
+                    "artists": [],
+                    "duration_ms": 200000,
+                },
+            ],
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual((result["present"], result["uncertain"], result["missing"]), (1, 4, 0))
+        items = {
+            row["track_id"]: row
+            for row in self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")
+        }
+        remix_conflict = items["101:201"]
+        self.assertEqual(remix_conflict["status"], "uncertain_match")
+        self.assertEqual(remix_conflict["match_reason_code"], "version_conflict")
+        self.assertIsNone(remix_conflict["recording_id"])
+        remix_match = items["102:202"]
+        self.assertEqual(remix_match["status"], "present")
+        self.assertEqual((remix_match["recording_id"], remix_match["file_id"]), (3, 3))
+        ambiguous = items["103:203"]
+        self.assertEqual(ambiguous["status"], "uncertain_match")
+        self.assertEqual(ambiguous["match_reason_code"], "ambiguous_candidates")
+        self.assertIsNone(ambiguous["recording_id"])
+        overlap = items["104:204"]
+        self.assertEqual(overlap["status"], "uncertain_match")
+        self.assertEqual(overlap["match_confidence"], "low")
+        self.assertIsNone(overlap["recording_id"])
+        no_artist = items["105:205"]
+        self.assertEqual(no_artist["status"], "uncertain_match")
+        self.assertEqual(no_artist["match_reason_code"], "insufficient_metadata")
+        self.assertIsNone(no_artist["recording_id"])
+
+    def test_same_title_disjoint_artist_does_not_block_unique_match(self):
+        self.seed_local(1, 1, title="Shared Title", artists=["Other Artist"])
+        self.seed_local(2, 2, title="Shared Title", artists=["Target Artist"])
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Shared Title",
+                "artists": ["Target Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual((result["present"], result["uncertain"]), (1, 0))
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (2, 2))
+        evidence = json.loads(item["match_evidence_json"])
+        candidate_ids = {candidate["recording_id"] for candidate in evidence["candidates"]}
+        self.assertEqual(candidate_ids, {2})
+
+    def test_snapshot_refresh_preserves_matching_fields(self):
+        self.seed_local(1, 1, title="First", artists=["Artist"])
+        first = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([
+                make_track("101:201", title="First", artists=("Artist",)),
+                make_track("102:202", title="Removed", artists=("Artist",)),
+            ]),
+            now=NOW1,
+        )
+        self.db.conn.execute(
+            "UPDATE sync_item SET status='present', recording_id=1, file_id=1, "
+            "match_confidence='high', match_reason_code='metadata_exact', "
+            "match_evidence_json='{\"selected\":1}', matched_at=?, match_invalidated_at=NULL "
+            "WHERE run_id=? AND track_id='101:201'",
+            (NOW2, first["run_id"]),
+        )
+        self.db.conn.execute(
+            "UPDATE sync_item SET status='uncertain_match', recording_id=NULL, file_id=NULL, "
+            "match_confidence='low', match_reason_code='version_conflict', "
+            "match_evidence_json='{\"conflict\":true}', matched_at=NULL, match_invalidated_at=? "
+            "WHERE run_id=? AND track_id='102:202'",
+            (NOW3, first["run_id"]),
+        )
+        self.db.conn.commit()
+
+        second = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([
+                make_track("101:201", title="First", artists=("Artist",)),
+                make_track("103:203", title="New", artists=("Artist",)),
+            ]),
+            now=NOW2,
+        )
+
+        rows = {
+            row["track_id"]: row
+            for row in self.rows("SELECT * FROM sync_item WHERE run_id=?", (second["run_id"],))
+        }
+        kept = rows["101:201"]
+        self.assertEqual(kept["status"], "present")
+        self.assertEqual((kept["recording_id"], kept["file_id"]), (1, 1))
+        self.assertEqual(kept["match_confidence"], "high")
+        self.assertEqual(kept["match_reason_code"], "metadata_exact")
+        self.assertEqual(kept["match_evidence_json"], '{"selected":1}')
+        self.assertEqual(kept["matched_at"], NOW2)
+        removed = rows["102:202"]
+        self.assertEqual(removed["status"], "removed_from_favorites")
+        self.assertEqual(removed["match_confidence"], "low")
+        self.assertEqual(removed["match_reason_code"], "version_conflict")
+        self.assertEqual(removed["match_evidence_json"], '{"conflict":true}')
+        self.assertEqual(removed["match_invalidated_at"], NOW3)
+        new_item = rows["103:203"]
+        self.assertIsNone(new_item["match_confidence"])
+        self.assertIsNone(new_item["match_reason_code"])
+        self.assertEqual(new_item["match_evidence_json"], "{}")
+        self.assertIsNone(new_item["matched_at"])
+        self.assertIsNone(new_item["match_invalidated_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()

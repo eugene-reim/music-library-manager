@@ -287,6 +287,37 @@ class FavoritesEngineTests(unittest.TestCase):
         self.assertEqual([item["last_seen_at"] for item in second_items], [NOW2, NOW2])
         self.assertEqual([item["status"] for item in second_items], ["missing", "missing"])
 
+    def test_refresh_preserves_matching_fields_for_new_snapshot(self):
+        first = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Song")]),
+            now=NOW1,
+        )
+        self.db.conn.execute(
+            "UPDATE sync_item SET status='uncertain_match', match_confidence='low', "
+            "match_reason_code='version_conflict', match_evidence_json='{\"kept\":true}', "
+            "matched_at=NULL, match_invalidated_at=? WHERE run_id=? AND track_id='101:201'",
+            (NOW2, first["run_id"]),
+        )
+        self.db.conn.commit()
+
+        second = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Song")]),
+            now=NOW2,
+        )
+
+        item = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? AND track_id='101:201'",
+            (second["run_id"],),
+        )[0]
+        self.assertEqual(item["status"], "uncertain_match")
+        self.assertEqual(item["match_confidence"], "low")
+        self.assertEqual(item["match_reason_code"], "version_conflict")
+        self.assertEqual(item["match_evidence_json"], '{"kept":true}')
+        self.assertIsNone(item["matched_at"])
+        self.assertEqual(item["match_invalidated_at"], NOW2)
+
     def test_added_and_removed_favorites_update_snapshot_and_leave_local_files_untouched(self):
         local_file = self.root / "local-audio.flac"
         local_file.write_bytes(b"local-audio-bytes")
