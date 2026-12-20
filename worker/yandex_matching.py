@@ -1,8 +1,13 @@
+import argparse
 import json
+import os
 import re
+import sqlite3
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from catalog_core import classify_version, fingerprint_from_raw, norm_text, now_iso
+from catalog_core import CatalogDB, classify_version, fingerprint_from_raw, norm_text, now_iso
 from duplicate_service import DuplicateConfig, compare_fingerprints
 
 CONNECTION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
@@ -659,7 +664,11 @@ def _evaluate_item(
         return "uncertain_match", UNCERTAIN_LOW, reason, None, evidence, invalidated_skipped
 
     if not near:
-        reason = "no_local_candidate"
+        reason = (
+            "manual_match_invalidated"
+            if invalidated_skipped
+            else "no_local_candidate"
+        )
         evidence = {**evidence_base, "review_reason": None}
         return "missing", CONFIDENCE_NONE, reason, None, evidence, invalidated_skipped
 
@@ -1179,3 +1188,380 @@ def match_favorites(
         db.conn.rollback()
         raise
     return result
+
+
+def _latest_succeeded_run_id(db: Any, connection_id: str) -> str:
+    row = db.conn.execute(
+        "SELECT id FROM sync_run WHERE connection_id=? AND playlist_uuid IS NULL "
+        "AND status='succeeded' ORDER BY finished_at DESC, id DESC LIMIT 1",
+        (connection_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("no succeeded favorites run")
+    return str(row["id"])
+
+
+def _invalidation_target_item(
+    db: Any,
+    *,
+    connection_id: str,
+    latest_run_id: str,
+    sync_item_id: Optional[int],
+    track_id: Optional[str],
+) -> Dict[str, Any]:
+    if sync_item_id is not None:
+        if isinstance(sync_item_id, bool) or not isinstance(sync_item_id, int) or sync_item_id <= 0:
+            raise ValueError("invalid sync_item_id")
+        row = db.conn.execute(
+            "SELECT * FROM sync_item WHERE id=?",
+            (sync_item_id,),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["run_id"] or "") != latest_run_id
+            or row["connection_id"] != connection_id
+            or row["playlist_uuid"] is not None
+        ):
+            raise ValueError("no favorite target found")
+    else:
+        if not isinstance(track_id, str) or not track_id.strip():
+            raise ValueError("no favorite target found")
+        row = db.conn.execute(
+            "SELECT * FROM sync_item WHERE run_id=? AND connection_id=? AND track_id=? "
+            "AND playlist_uuid IS NULL ORDER BY id DESC LIMIT 1",
+            (latest_run_id, connection_id, track_id.strip()),
+        ).fetchone()
+        if row is None:
+            raise ValueError("no favorite target found")
+    item = dict(row)
+    if item["status"] == "removed_from_favorites":
+        raise ValueError("target favorite is removed")
+    return item
+
+
+def _invalidation_candidate(
+    db: Any,
+    item: Dict[str, Any],
+    state: Optional[Dict[str, Any]],
+    recording_id: Optional[int],
+) -> Tuple[int, Optional[int]]:
+    if recording_id is None:
+        candidate = item["recording_id"]
+        if candidate is None and state is not None:
+            candidate = state["recording_id"]
+        if candidate is None:
+            raise ValueError("no match candidate to invalidate")
+    else:
+        if isinstance(recording_id, bool) or not isinstance(recording_id, int) or recording_id <= 0:
+            raise ValueError("invalid recording_id")
+        candidate = recording_id
+    recording_id = int(candidate)
+    exists = db.conn.execute(
+        "SELECT id FROM recordings WHERE id=?",
+        (recording_id,),
+    ).fetchone()
+    if exists is None:
+        raise ValueError("invalid recording_id")
+    file_id = None
+    if item["recording_id"] == recording_id and item["file_id"] is not None:
+        file_id = int(item["file_id"])
+    elif (
+        state is not None
+        and state["recording_id"] == recording_id
+        and state["file_id"] is not None
+    ):
+        file_id = int(state["file_id"])
+    else:
+        row = db.conn.execute(
+            "SELECT id FROM files WHERE recording_id=? "
+            "ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC LIMIT 1",
+            (recording_id,),
+        ).fetchone()
+        if row is not None:
+            file_id = int(row["id"])
+    return recording_id, file_id
+
+
+def _write_invalidation(
+    db: Any,
+    *,
+    connection_id: str,
+    track_id: str,
+    recording_id: int,
+    file_id: Optional[int],
+    note: Optional[str],
+    stamp: str,
+) -> bool:
+    note_value = str(note).strip() if note is not None else None
+    if note_value == "":
+        note_value = None
+    existing = db.conn.execute(
+        "SELECT * FROM yandex_match_invalidations WHERE connection_id=? AND track_id=? "
+        "AND recording_id=?",
+        (connection_id, track_id, recording_id),
+    ).fetchone()
+    if existing is None:
+        db.conn.execute(
+            "INSERT INTO yandex_match_invalidations(connection_id, track_id, recording_id, "
+            "file_id, note, created_at) VALUES(?,?,?,?,?,?)",
+            (connection_id, track_id, recording_id, file_id, note_value, stamp),
+        )
+        return True
+    changed_file = file_id if file_id is not None else existing["file_id"]
+    if changed_file != existing["file_id"] or note_value != existing["note"]:
+        db.conn.execute(
+            "UPDATE yandex_match_invalidations SET file_id=?, note=? WHERE id=?",
+            (changed_file, note_value, existing["id"]),
+        )
+    return False
+
+
+def invalidate_favorite_match(
+    db: Any,
+    *,
+    connection_id: str = "default",
+    track_id: Optional[str] = None,
+    sync_item_id: Optional[int] = None,
+    recording_id: Optional[int] = None,
+    note: Optional[str] = None,
+    now: Optional[str] = None,
+) -> Dict[str, Any]:
+    connection_id = _validate_connection_id(connection_id)
+    latest_run_id = _latest_succeeded_run_id(db, connection_id)
+    item = _invalidation_target_item(
+        db,
+        connection_id=connection_id,
+        latest_run_id=latest_run_id,
+        sync_item_id=sync_item_id,
+        track_id=track_id,
+    )
+    state = _state_for_track(db, connection_id, str(item["track_id"]))
+    rejected_recording_id, rejected_file_id = _invalidation_candidate(
+        db,
+        item,
+        state,
+        recording_id,
+    )
+    stamp = now or now_iso()
+    candidates = _load_local_candidates(db)
+    config = DuplicateConfig.from_env()
+    try:
+        _begin_immediate(db)
+        created = _write_invalidation(
+            db,
+            connection_id=connection_id,
+            track_id=str(item["track_id"]),
+            recording_id=rejected_recording_id,
+            file_id=rejected_file_id,
+            note=note,
+            stamp=stamp,
+        )
+        eval_state = dict(state) if state is not None else None
+        if (
+            state is not None
+            and (
+                state["recording_id"] == rejected_recording_id
+                or (
+                    rejected_file_id is not None
+                    and state["file_id"] == rejected_file_id
+                )
+            )
+        ):
+            db.conn.execute(
+                "UPDATE yandex_track_matches SET reference_fingerprint=NULL, "
+                "fingerprint_algorithm=NULL WHERE id=?",
+                (state["id"],),
+            )
+            eval_state["reference_fingerprint"] = None
+            eval_state["fingerprint_algorithm"] = None
+        if (
+            eval_state is not None
+            and eval_state.get("recording_id") != rejected_recording_id
+        ):
+            eval_state = None
+        invalidated_recordings = {
+            int(row["recording_id"])
+            for row in db.conn.execute(
+                "SELECT recording_id FROM yandex_match_invalidations "
+                "WHERE connection_id=? AND track_id=?",
+                (connection_id, str(item["track_id"])),
+            ).fetchall()
+        }
+        status, confidence, reason, selected, evidence, _skipped = _evaluate_item(
+            item,
+            candidates,
+            invalidated_recordings,
+            state=eval_state,
+            config=config,
+        )
+        if status == "missing":
+            reason = "manual_match_invalidated"
+            confidence = CONFIDENCE_NONE
+            evidence["review_reason"] = None
+        evidence_json = _canonical_json(evidence)
+        selected_recording = selected["recording_id"] if selected is not None else None
+        selected_file = selected["file_id"] if selected is not None else None
+        db.conn.execute(
+            "UPDATE sync_item SET status=?, recording_id=?, file_id=?, match_confidence=?, "
+            "match_reason_code=?, match_evidence_json=?, matched_at=?, match_invalidated_at=?, "
+            "updated_at=? WHERE id=? AND run_id=?",
+            (
+                status,
+                selected_recording,
+                selected_file,
+                confidence,
+                reason,
+                evidence_json,
+                stamp if status == "present" else None,
+                stamp,
+                stamp,
+                item["id"],
+                latest_run_id,
+            ),
+        )
+        _upsert_track_state(
+            db,
+            run_id=latest_run_id,
+            connection_id=connection_id,
+            item=item,
+            status=status,
+            confidence=confidence,
+            reason_code=reason,
+            evidence_json=evidence_json,
+            selected=selected,
+            stamp=stamp,
+        )
+        if status == "uncertain_match":
+            _upsert_yandex_review(
+                db,
+                connection_id=connection_id,
+                item=item,
+                reason=reason,
+                confidence=confidence,
+                evidence=evidence,
+                stamp=stamp,
+            )
+        else:
+            _resolve_yandex_reviews(
+                db,
+                connection_id=connection_id,
+                track_id=str(item["track_id"]),
+                stamp=stamp,
+                note=REVIEW_NOTE_CONFIDENT,
+            )
+        _refresh_run_counts(db, latest_run_id)
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+    return {
+        "connection_id": connection_id,
+        "track_id": str(item["track_id"]),
+        "sync_item_id": int(item["id"]),
+        "rejected_recording_id": rejected_recording_id,
+        "rejected_file_id": rejected_file_id,
+        "created_invalidation": created,
+        "status": status,
+        "match_reason_code": reason,
+    }
+
+
+def _connection_id_from_env() -> str:
+    value = os.environ.get("YANDEX_FAVORITES_CONNECTION_ID")
+    return value.strip() if isinstance(value, str) and value.strip() else "default"
+
+
+def _database_path(args: argparse.Namespace) -> Path:
+    if args.database_file:
+        return Path(args.database_file)
+    env_file = os.environ.get("MUSIC_DATABASE_FILE")
+    if env_file:
+        return Path(env_file)
+    directory = args.database_dir or os.environ.get("MUSIC_DATABASE_DIR", "/music/database")
+    return Path(directory) / "catalog.sqlite3"
+
+
+SAFE_CLI_VALUE_ERRORS = {
+    "invalid connection_id",
+    "no succeeded favorites run",
+    "run is not the latest succeeded favorites run",
+    "invalid sync_item_id",
+    "no favorite target found",
+    "target favorite is removed",
+    "no match candidate to invalidate",
+    "invalid recording_id",
+    "invalid arguments",
+}
+
+
+def _safe_cli_message(error: Exception) -> str:
+    if isinstance(error, ValueError):
+        message = str(error)
+        if message in SAFE_CLI_VALUE_ERRORS:
+            return message
+        return "invalid argument or configuration"
+    if isinstance(error, sqlite3.Error):
+        return "database operation failed"
+    if isinstance(error, OSError):
+        return "operation failed"
+    return "operation failed"
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError("invalid arguments")
+
+
+def _add_match_cli_args(parser: argparse.ArgumentParser, *, invalidate: bool) -> None:
+    parser.add_argument("--connection-id", default=None)
+    parser.add_argument("--database-dir", default=None)
+    parser.add_argument("--database-file", default=None)
+    if invalidate:
+        parser.add_argument("--track-id", default=None)
+        parser.add_argument("--sync-item-id", type=int, default=None)
+        parser.add_argument("--recording-id", type=int, default=None)
+        parser.add_argument("--note", default=None)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = _SafeArgumentParser(description="Match and review Yandex Music favorites")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    match_parser = subparsers.add_parser("match")
+    _add_match_cli_args(match_parser, invalidate=False)
+    invalidate_parser = subparsers.add_parser("invalidate")
+    _add_match_cli_args(invalidate_parser, invalidate=True)
+    db = None
+    try:
+        args = parser.parse_args(argv)
+        connection_id = (
+            args.connection_id
+            if args.connection_id is not None
+            else _connection_id_from_env()
+        )
+        db = CatalogDB(_database_path(args))
+        if args.command == "match":
+            result = match_favorites(db, connection_id=connection_id)
+        else:
+            result = invalidate_favorite_match(
+                db,
+                connection_id=connection_id,
+                track_id=args.track_id,
+                sync_item_id=args.sync_item_id,
+                recording_id=args.recording_id,
+                note=args.note,
+            )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except ValueError as error:
+        print(f"error: {_safe_cli_message(error)}", file=sys.stderr)
+        return 2
+    except Exception as error:
+        print(f"error: {_safe_cli_message(error)}", file=sys.stderr)
+        return 1
+    finally:
+        if db is not None:
+            db.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

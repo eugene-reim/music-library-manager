@@ -1,14 +1,18 @@
+import contextlib
 import hashlib
+import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from catalog_core import CatalogDB, classify_version, make_version_key, norm_text
 from yandex_favorites import refresh_favorites
-from yandex_matching import match_favorites
+from yandex_matching import invalidate_favorite_match, main, match_favorites
 from yandex_music_client import Track
 
 NOW1 = "2026-01-01T00:00:00+00:00"
@@ -62,6 +66,13 @@ class FavoritesMatchingTests(unittest.TestCase):
 
     def rows(self, query, params=()):
         return [dict(row) for row in self.db.conn.execute(query, params).fetchall()]
+
+    def run_cli(self, argv, *, env=None):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.dict(os.environ, env or {}, clear=True), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
 
     def artist_id(self, name):
         key = norm_text(name)
@@ -1483,6 +1494,494 @@ class FavoritesMatchingTests(unittest.TestCase):
         self.assertEqual(resolved_second["status"], "resolved")
         self.assertEqual(resolved_second["resolved_at"], NOW4)
         self.assertIn("no longer active", resolved_second["resolution_note"].lower())
+
+
+    def test_invalidate_match_clears_links_and_recomputes_remaining(self):
+        first_local = self.seed_local(
+            1,
+            1,
+            title="Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+        match_favorites(self.db, now=NOW1)
+        second_local = self.seed_local(
+            2,
+            2,
+            title="Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(2),
+        )
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        first_bytes = first_local.read_bytes()
+        second_bytes = second_local.read_bytes()
+
+        result = invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            note="wrong local copy",
+            now=NOW2,
+        )
+
+        self.assertEqual(result, {
+            "connection_id": "default",
+            "track_id": "101:201",
+            "sync_item_id": item["id"],
+            "rejected_recording_id": 1,
+            "rejected_file_id": 1,
+            "created_invalidation": True,
+            "status": "present",
+            "match_reason_code": "metadata_exact",
+        })
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (2, 2))
+        self.assertEqual(item["match_confidence"], "high")
+        self.assertEqual(item["match_reason_code"], "metadata_exact")
+        self.assertEqual(item["matched_at"], NOW2)
+        self.assertEqual(item["match_invalidated_at"], NOW2)
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual((state["status"], state["recording_id"], state["file_id"]), ("present", 2, 2))
+        self.assertEqual(state["reference_fingerprint"], fingerprint_bytes(2))
+        invalidation = self.rows("SELECT * FROM yandex_match_invalidations")[0]
+        self.assertEqual(
+            (
+                invalidation["connection_id"],
+                invalidation["track_id"],
+                invalidation["recording_id"],
+                invalidation["file_id"],
+                invalidation["note"],
+                invalidation["created_at"],
+            ),
+            ("default", "101:201", 1, 1, "wrong local copy", NOW2),
+        )
+
+        second = invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            now=NOW3,
+        )
+
+        self.assertEqual(second["rejected_recording_id"], 2)
+        self.assertEqual(second["rejected_file_id"], 2)
+        self.assertTrue(second["created_invalidation"])
+        self.assertEqual(second["status"], "missing")
+        self.assertEqual(second["match_reason_code"], "manual_match_invalidated")
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        self.assertEqual(item["status"], "missing")
+        self.assertIsNone(item["recording_id"])
+        self.assertIsNone(item["file_id"])
+        self.assertEqual(item["match_confidence"], "none")
+        self.assertEqual(item["match_reason_code"], "manual_match_invalidated")
+        self.assertIsNone(item["matched_at"])
+        self.assertEqual(item["match_invalidated_at"], NOW3)
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["status"], "missing")
+        self.assertIsNone(state["recording_id"])
+        self.assertIsNone(state["file_id"])
+        self.assertEqual(state["match_reason_code"], "manual_match_invalidated")
+        self.assertIsNone(state["reference_fingerprint"])
+        self.assertEqual(first_local.read_bytes(), first_bytes)
+        self.assertEqual(second_local.read_bytes(), second_bytes)
+
+    def test_invalidate_resolves_pending_review_and_missing_reason(self):
+        self.seed_local(
+            1,
+            1,
+            title="Review Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Review Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+        match_favorites(self.db, now=NOW1)
+        review = self.rows("SELECT * FROM review_queue WHERE review_kind='yandex_match'")[0]
+        self.assertEqual(review["status"], "pending")
+
+        result = invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            recording_id=1,
+            note="candidate rejected",
+            now=NOW2,
+        )
+
+        self.assertEqual(result["status"], "missing")
+        self.assertEqual(result["match_reason_code"], "manual_match_invalidated")
+        self.assertEqual(result["rejected_recording_id"], 1)
+        self.assertEqual(result["rejected_file_id"], 1)
+        resolved = self.rows("SELECT * FROM review_queue WHERE id=?", (review["id"],))[0]
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(resolved["resolved_at"], NOW2)
+        self.assertTrue(resolved["resolution_note"])
+
+    def test_invalidation_is_idempotent(self):
+        self.seed_local(
+            1,
+            1,
+            title="Idem Invalidate",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Idem Invalidate",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+        match_favorites(self.db, now=NOW1)
+
+        first = invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            recording_id=1,
+            note="first note",
+            now=NOW2,
+        )
+        second = invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            recording_id=1,
+            note="updated note",
+            now=NOW3,
+        )
+
+        self.assertTrue(first["created_invalidation"])
+        self.assertFalse(second["created_invalidation"])
+        self.assertEqual(first["status"], second["status"])
+        self.assertEqual(first["match_reason_code"], second["match_reason_code"])
+        self.assertEqual(second["rejected_recording_id"], 1)
+        rows = self.rows("SELECT * FROM yandex_match_invalidations")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["note"], "updated note")
+        self.assertEqual(rows[0]["created_at"], NOW2)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        self.assertEqual(item["status"], "missing")
+        self.assertEqual(item["match_reason_code"], "manual_match_invalidated")
+
+    def test_invalidation_persists_across_snapshots(self):
+        self.seed_local(
+            1,
+            1,
+            title="Persist Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        first = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Persist Song", artists=("Artist",))]),
+            now=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            note="reject recording",
+            now=NOW2,
+        )
+        first_after_invalidation = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=?",
+            (first["run_id"],),
+        )[0]
+        self.assertEqual(first_after_invalidation["status"], "missing")
+        self.assertEqual(
+            first_after_invalidation["match_reason_code"],
+            "manual_match_invalidated",
+        )
+        second = refresh_favorites(self.db, FakeFavoritesClient([]), now=NOW2)
+        removed = match_favorites(self.db, now=NOW2)
+        self.assertEqual(removed["processed"], 0)
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["status"], "removed")
+
+        third = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Persist Song", artists=("Artist",))]),
+            now=NOW3,
+        )
+        re_added = match_favorites(self.db, now=NOW4)
+
+        self.assertEqual(re_added["missing"], 1)
+        self.assertEqual(re_added["invalidated_skipped"], 1)
+        item = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? AND track_id='101:201'",
+            (third["run_id"],),
+        )[0]
+        self.assertEqual(item["status"], "missing")
+        self.assertEqual(item["match_reason_code"], "manual_match_invalidated")
+        self.assertIsNone(item["recording_id"])
+        self.assertEqual(len(self.rows("SELECT * FROM yandex_match_invalidations")), 1)
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_item WHERE run_id=?", (first["run_id"],))[0],
+            first_after_invalidation,
+        )
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_item WHERE run_id=?", (second["run_id"],))[0]["status"],
+            "removed_from_favorites",
+        )
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual((state["status"], state["match_reason_code"]), ("missing", "manual_match_invalidated"))
+
+    def test_invalidation_does_not_affect_other_favorite(self):
+        self.seed_local(
+            1,
+            1,
+            title="Shared File",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [
+                {
+                    "track_id": "101:201",
+                    "title": "Shared File",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+                {
+                    "track_id": "102:202",
+                    "title": "Shared File",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+            ],
+        )
+        match_favorites(self.db, now=NOW1)
+
+        result = invalidate_favorite_match(
+            self.db,
+            track_id="101:201",
+            now=NOW2,
+        )
+
+        self.assertEqual(result["status"], "missing")
+        items = {
+            row["track_id"]: row
+            for row in self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")
+        }
+        self.assertEqual(items["101:201"]["status"], "missing")
+        self.assertIsNone(items["101:201"]["recording_id"])
+        self.assertEqual(items["102:202"]["status"], "present")
+        self.assertEqual((items["102:202"]["recording_id"], items["102:202"]["file_id"]), (1, 1))
+        states = {
+            row["track_id"]: row
+            for row in self.rows("SELECT * FROM yandex_track_matches")
+        }
+        self.assertEqual(states["101:201"]["status"], "missing")
+        self.assertEqual(states["102:202"]["status"], "present")
+        self.assertEqual((states["102:202"]["recording_id"], states["102:202"]["file_id"]), (1, 1))
+        invalidations = self.rows("SELECT * FROM yandex_match_invalidations")
+        self.assertEqual([(row["track_id"], row["recording_id"]) for row in invalidations], [("101:201", 1)])
+
+    def test_historical_targets_are_rejected(self):
+        self.seed_local(
+            1,
+            1,
+            title="Historical Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Historical Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        old_item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_first'")[0]
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Historical Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+        with self.assertRaises(ValueError):
+            invalidate_favorite_match(
+                self.db,
+                sync_item_id=old_item["id"],
+                recording_id=1,
+                now=NOW3,
+            )
+        with self.assertRaises(ValueError):
+            match_favorites(self.db, run_id="sync_first", now=NOW3)
+
+        self.seed_snapshot(
+            "sync_third",
+            [{
+                "track_id": "101:201",
+                "title": "Historical Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+                "status": "removed_from_favorites",
+            }],
+            finished_at=NOW3,
+        )
+        removed_item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_third'")[0]
+        for kwargs in (
+            {"track_id": "101:201", "recording_id": 1},
+            {"sync_item_id": removed_item["id"], "recording_id": 1},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    invalidate_favorite_match(self.db, now=NOW4, **kwargs)
+        self.assertEqual(self.rows("SELECT * FROM yandex_match_invalidations"), [])
+
+    def test_cli_match_prints_safe_json_and_handles_errors(self):
+        self.seed_local(
+            1,
+            1,
+            title="CLI Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "CLI Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+
+        code, stdout, stderr = self.run_cli([
+            "match",
+            "--database-file",
+            self.db.path,
+            "--connection-id",
+            "default",
+        ])
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(payload["run_id"], "sync_run")
+        self.assertEqual(payload["present"], 1)
+        self.assertNotIn("secret-token-value", stdout + stderr)
+
+        code, stdout, stderr = self.run_cli([
+            "match",
+            "--database-file",
+            self.db.path,
+            "--connection-id",
+            "bad id",
+        ])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("connection_id", stderr.lower())
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn(str(self.root), stderr)
+
+        for env in (
+            {"MUSIC_DATABASE_FILE": self.db.path},
+            {"MUSIC_DATABASE_DIR": str(self.root)},
+        ):
+            with self.subTest(env=env):
+                code, stdout, stderr = self.run_cli(["match"], env=env)
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual(json.loads(stdout)["present"], 1)
+
+        with patch(
+            "yandex_matching.match_favorites",
+            side_effect=RuntimeError("secret-token-value /host/private/path"),
+        ):
+            code, stdout, stderr = self.run_cli([
+                "match",
+                "--database-file",
+                self.db.path,
+            ])
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("operation failed", stderr.lower())
+        self.assertNotIn("secret-token-value", stderr)
+        self.assertNotIn("/host/private", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_cli_invalidate_prints_safe_json(self):
+        self.seed_local(
+            1,
+            1,
+            title="CLI Invalidate",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "CLI Invalidate",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+        match_favorites(self.db, now=NOW1)
+
+        code, stdout, stderr = self.run_cli([
+            "invalidate",
+            "--database-file",
+            self.db.path,
+            "--connection-id",
+            "default",
+            "--track-id",
+            "101:201",
+            "--recording-id",
+            "1",
+            "--note",
+            "wrong local copy",
+        ])
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        result = json.loads(stdout)
+        self.assertEqual(result["status"], "missing")
+        self.assertEqual(result["match_reason_code"], "manual_match_invalidated")
+        self.assertTrue(result["created_invalidation"])
+        self.assertEqual(result["rejected_recording_id"], 1)
+        self.assertEqual(result["rejected_file_id"], 1)
+        self.assertNotIn("secret-token-value", stdout + stderr)
+        self.assertEqual(len(self.rows("SELECT * FROM yandex_match_invalidations")), 1)
+
+        code, stdout, stderr = self.run_cli([
+            "invalidate",
+            "--database-file",
+            self.db.path,
+            "--track-id",
+            "999:999",
+            "--recording-id",
+            "1",
+        ])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("target", stderr.lower())
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn(str(self.root), stderr)
+        self.assertNotIn("secret-token-value", stderr)
 
 
 if __name__ == "__main__":
