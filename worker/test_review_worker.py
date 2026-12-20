@@ -1163,6 +1163,44 @@ class ReviewWorkerTests(unittest.TestCase):
         self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 1)
         self.assertIsNotNone(self.db.get_override("sha-1"))
 
+    def test_review_worker_rejects_yandex_match_kind(self):
+        source = self.seed_review()
+        self.db.conn.execute(
+            "UPDATE review_queue SET review_kind='yandex_match', connection_id='default', track_id='101:201' WHERE id=1"
+        )
+        self.db.conn.commit()
+        self.queue_job(
+            "job-yandex-match",
+            "approve",
+            metadata={"artist": "Artist", "title": "Song", "album": "Album"},
+        )
+        claimed = claim_review_job(self.db, worker_id="worker-a")
+        self.assertEqual(claimed["id"], "job-yandex-match")
+
+        result = process_review_job(
+            self.db,
+            "job-yandex-match",
+            worker_id="worker-a",
+            inbox_dir=self.inbox,
+            quarantine_dir=self.quarantine,
+        )
+
+        self.assertEqual(result["status"], "failed_terminal")
+        self.assertEqual(result["error_code"], "review_kind_not_supported")
+        job = self.db.conn.execute(
+            "SELECT status, error_code, error_summary FROM jobs WHERE id='job-yandex-match'"
+        ).fetchone()
+        self.assertEqual((job["status"], job["error_code"]), ("failed_terminal", "review_kind_not_supported"))
+        self.assertNotIn(str(self.tmp.name), job["error_summary"])
+        review = self.db.conn.execute("SELECT status, revision FROM review_queue WHERE id=1").fetchone()
+        self.assertEqual((review["status"], review["revision"]), ("pending", 1))
+        self.assertTrue(source.is_file())
+        self.assertEqual(source.read_bytes(), b"audio-bytes")
+        self.assertEqual(list(self.inbox.iterdir()), [])
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM jobs WHERE type='ingest.process'").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM manual_overrides").fetchone()[0], 0)
+        self.assertEqual(self.db.conn.execute("SELECT COUNT(*) FROM import_history").fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

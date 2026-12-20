@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 from duplicate_service import compare_fingerprints  # noqa: F401
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 LOSSLESS_CODECS = {"flac", "alac", "wavpack", "ape", "aiff", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_s16be", "pcm_s24be"}
 VERSION_CONTEXT_WORDS = (
     r"(?:version|mix|edit|edition|recording|session|concert|cut|play|audio|"
@@ -458,7 +458,11 @@ CREATE TABLE IF NOT EXISTS review_queue (
     created_at TEXT NOT NULL,
     resolved_at TEXT,
     resolution_note TEXT,
-    revision INTEGER NOT NULL DEFAULT 1
+    revision INTEGER NOT NULL DEFAULT 1,
+    review_kind TEXT NOT NULL DEFAULT 'file' CHECK (review_kind IN ('file', 'yandex_match')),
+    sync_item_id INTEGER REFERENCES sync_item(id) ON DELETE SET NULL,
+    connection_id TEXT,
+    track_id TEXT
 );
 CREATE TABLE IF NOT EXISTS import_history (
     id INTEGER PRIMARY KEY,
@@ -567,6 +571,11 @@ CREATE TABLE IF NOT EXISTS sync_item (
     legacy_playlist_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT,
+    match_confidence TEXT,
+    match_reason_code TEXT,
+    match_evidence_json TEXT NOT NULL DEFAULT '{}',
+    matched_at TEXT,
+    match_invalidated_at TEXT,
     CHECK (run_id IS NOT NULL OR playlist_uuid IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_run_started_at ON sync_run(started_at);
@@ -583,6 +592,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_item_legacy_snapshot
     ON sync_item(playlist_uuid, track_id) WHERE run_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_item_run_track
     ON sync_item(run_id, track_id) WHERE run_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS yandex_track_matches (
+    id INTEGER PRIMARY KEY,
+    connection_id TEXT NOT NULL DEFAULT 'default',
+    track_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'missing',
+    recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
+    file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
+    stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    match_confidence TEXT,
+    match_reason_code TEXT,
+    match_evidence_json TEXT NOT NULL DEFAULT '{}',
+    metadata_hash TEXT,
+    candidate_pool_hash TEXT,
+    reference_fingerprint BLOB,
+    fingerprint_algorithm INTEGER,
+    last_run_id TEXT REFERENCES sync_run(id) ON DELETE SET NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(connection_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_yandex_track_matches_status
+    ON yandex_track_matches(status, connection_id);
+CREATE TABLE IF NOT EXISTS yandex_match_invalidations (
+    id INTEGER PRIMARY KEY,
+    connection_id TEXT NOT NULL DEFAULT 'default',
+    track_id TEXT NOT NULL,
+    recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+    file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    note TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(connection_id, track_id, recording_id)
+);
+CREATE INDEX IF NOT EXISTS idx_yandex_match_invalidations_track
+    ON yandex_match_invalidations(connection_id, track_id);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY,
     type TEXT NOT NULL,
@@ -884,7 +929,13 @@ class CatalogDB:
     def _ensure_columns(self):
         additions = {
             "files": {"revision": "revision INTEGER NOT NULL DEFAULT 1"},
-            "review_queue": {"revision": "revision INTEGER NOT NULL DEFAULT 1"},
+            "review_queue": {
+                "revision": "revision INTEGER NOT NULL DEFAULT 1",
+                "review_kind": "review_kind TEXT NOT NULL DEFAULT 'file' CHECK (review_kind IN ('file', 'yandex_match'))",
+                "sync_item_id": "sync_item_id INTEGER REFERENCES sync_item(id) ON DELETE SET NULL",
+                "connection_id": "connection_id TEXT",
+                "track_id": "track_id TEXT",
+            },
             "quality_upgrades": {
                 "candidate_file_id": "candidate_file_id INTEGER REFERENCES files(id)",
                 "revision": "revision INTEGER NOT NULL DEFAULT 1",
@@ -896,12 +947,34 @@ class CatalogDB:
                 "trigger_type": "trigger_type TEXT NOT NULL DEFAULT 'manual'",
                 "diff_json": "diff_json TEXT NOT NULL DEFAULT '{}'",
             },
+            "sync_item": {
+                "match_confidence": "match_confidence TEXT",
+                "match_reason_code": "match_reason_code TEXT",
+                "match_evidence_json": "match_evidence_json TEXT NOT NULL DEFAULT '{}'",
+                "matched_at": "matched_at TEXT",
+                "match_invalidated_at": "match_invalidated_at TEXT",
+            },
+            "yandex_track_matches": {
+                "stable_recording_id": "stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL",
+                "stable_file_id": "stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL",
+                "candidate_pool_hash": "candidate_pool_hash TEXT",
+            },
         }
         for table, columns in additions.items():
             existing = {row[1] for row in self.conn.execute(f"PRAGMA table_info({table})")}
             for name, ddl in columns.items():
                 if name not in existing:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+        for statement in (
+            "CREATE INDEX IF NOT EXISTS idx_sync_item_match "
+            "ON sync_item(status, match_confidence)",
+            "CREATE INDEX IF NOT EXISTS idx_review_queue_yandex_match "
+            "ON review_queue(review_kind, status, connection_id, track_id)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_review_queue_active_yandex_match "
+            "ON review_queue(connection_id, track_id) "
+            "WHERE review_kind='yandex_match' AND status IN ('pending', 'queued')",
+        ):
+            self.conn.execute(statement)
 
     def migrate(self):
         self._ensure_columns()

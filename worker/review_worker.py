@@ -512,6 +512,17 @@ def process_review_job(
             f"Review {review_id} does not exist.", action, review_id, now=current,
         )
     review = dict(review_row)
+    if review.get("review_kind", "file") != "file":
+        return _fail_job(
+            db,
+            job_id,
+            worker_id,
+            "review_kind_not_supported",
+            "Only file reviews can be applied by review.apply.",
+            action,
+            review_id,
+            now=current,
+        )
     if int(review["revision"]) != int(expected_revision):
         return _fail_job(
             db, job_id, worker_id, "stale_revision",

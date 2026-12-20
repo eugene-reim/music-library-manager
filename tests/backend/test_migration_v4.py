@@ -65,7 +65,7 @@ def test_fresh_upgrade_head_creates_operational_tables(tmp_path):
     )
     connection = sqlite3.connect(database_path)
     try:
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_yandex_matching"
         columns_jobs = columns(database_path, "jobs")
         assert "entity_type" in columns_jobs and "entity_id" in columns_jobs
         assert "idempotency_key" in columns_jobs and "retry_of_job_id" in columns_jobs
@@ -95,7 +95,7 @@ def test_worker_catalog_upgrade_keeps_data_and_adds_operational_tables(tmp_path)
     connection = sqlite3.connect(database_path)
     try:
         assert connection.execute("SELECT COUNT(*) FROM review_queue WHERE id=1").fetchone()[0] == 1
-        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0006_favorites_snapshot"
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007_yandex_matching"
     finally:
         connection.close()
 
