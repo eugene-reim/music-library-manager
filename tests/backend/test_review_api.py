@@ -330,3 +330,58 @@ def test_unique_active_review_job_index_blocks_duplicate_queued_jobs(tmp_path):
         conn.rollback()
     finally:
         conn.close()
+
+
+def test_review_api_rejects_yandex_match_kind(tmp_path):
+    app, database_path = make_app(tmp_path)
+    seed_review(database_path, 1)
+    conn = sqlite3.connect(database_path)
+    try:
+        conn.execute(
+            "UPDATE review_queue SET review_kind='yandex_match', connection_id='default', track_id='101:201' WHERE id=1"
+        )
+        before = conn.execute(
+            "SELECT status, revision, review_kind, connection_id, track_id FROM review_queue WHERE id=1"
+        ).fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+
+    with TestClient(app) as client:
+        listed = client.get("/api/v1/reviews")
+        detail = client.get("/api/v1/reviews/1")
+        approve = client.post(
+            "/api/v1/reviews/1/approve",
+            json={"artist": "Artist", "title": "Song"},
+            headers=command_headers("kind-approve"),
+        )
+        reject = client.post(
+            "/api/v1/reviews/1/reject",
+            json={"note": "wrong"},
+            headers=command_headers("kind-reject"),
+        )
+        requeue = client.post(
+            "/api/v1/reviews/1/requeue",
+            json={},
+            headers=command_headers("kind-requeue"),
+        )
+
+    assert listed.status_code == 200 and listed.json()["total"] == 1
+    assert detail.status_code == 200
+    for response in (approve, reject, requeue):
+        assert response.status_code == 409
+        assert response.headers["content-type"].startswith("application/problem+json")
+        assert response.json()["code"] == "review_kind_not_supported"
+        assert "file review" in response.json()["detail"].lower()
+        assert "/tmp" not in response.text
+    conn = sqlite3.connect(database_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM idempotency_keys").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == 0
+        after = conn.execute(
+            "SELECT status, revision, review_kind, connection_id, track_id FROM review_queue WHERE id=1"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert after == before

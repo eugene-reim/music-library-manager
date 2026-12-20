@@ -231,6 +231,15 @@ def _command(request, db, review_id, action, payload, body_dict, idempotency_key
             instance=request.url.path,
             request_id=request_id,
         )
+    if review.get("review_kind", "file") != "file":
+        return problem_response(
+            status=409,
+            code="review_kind_not_supported",
+            title="Review action not supported",
+            detail="Only file reviews can be acted on through this endpoint.",
+            instance=request.url.path,
+            request_id=request_id,
+        )
     if int(review["revision"]) != expected_revision:
         return problem_response(
             status=412,

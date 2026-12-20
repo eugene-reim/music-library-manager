@@ -864,6 +864,118 @@ def _state_for_track(
     return dict(row) if row is not None else None
 
 
+REVIEW_KIND = "yandex_match"
+REVIEW_REASON = "yandex_match_review"
+REVIEW_NOTE_CONFIDENT = "matching outcome no longer requires review"
+REVIEW_NOTE_REMOVED = "favorite is no longer active"
+
+
+def _review_details(
+    connection_id: str,
+    item: Dict[str, Any],
+    reason: str,
+    confidence: str,
+    evidence: Dict[str, Any],
+) -> str:
+    return _canonical_json({
+        "review_kind": REVIEW_KIND,
+        "connection_id": connection_id,
+        "track_id": str(item["track_id"]),
+        "sync_item_id": int(item["id"]),
+        "reason_code": reason,
+        "match_confidence": confidence,
+        "evidence": evidence,
+    })
+
+
+def _upsert_yandex_review(
+    db: Any,
+    *,
+    connection_id: str,
+    item: Dict[str, Any],
+    reason: str,
+    confidence: str,
+    evidence: Dict[str, Any],
+    stamp: str,
+) -> str:
+    details_json = _review_details(connection_id, item, reason, confidence, evidence)
+    artists = _artists_from_item(item)
+    artist = ", ".join(artists)
+    title = item["title"]
+    album = item["album"]
+    existing = db.conn.execute(
+        "SELECT * FROM review_queue WHERE review_kind=? AND connection_id=? AND track_id=? "
+        "AND status IN ('pending', 'queued') ORDER BY id DESC LIMIT 1",
+        (REVIEW_KIND, connection_id, str(item["track_id"])),
+    ).fetchone()
+    if existing is None:
+        db.conn.execute(
+            "INSERT INTO review_queue(review_kind, sync_item_id, connection_id, track_id, "
+            "reason, details_json, status, revision, title, artist, album, created_at) "
+            "VALUES(?,?,?,?,?,?,'pending',1,?,?,?,?)",
+            (
+                REVIEW_KIND,
+                int(item["id"]),
+                connection_id,
+                str(item["track_id"]),
+                REVIEW_REASON,
+                details_json,
+                title,
+                artist,
+                album,
+                stamp,
+            ),
+        )
+        return "created"
+    if (
+        existing["sync_item_id"] == int(item["id"])
+        and existing["title"] == title
+        and existing["artist"] == artist
+        and existing["album"] == album
+        and existing["details_json"] == details_json
+    ):
+        return "unchanged"
+    db.conn.execute(
+        "UPDATE review_queue SET sync_item_id=?, title=?, artist=?, album=?, details_json=?, "
+        "revision=? WHERE id=? AND status IN ('pending', 'queued')",
+        (
+            int(item["id"]),
+            title,
+            artist,
+            album,
+            details_json,
+            int(existing["revision"] or 1) + 1,
+            existing["id"],
+        ),
+    )
+    return "updated"
+
+
+def _resolve_yandex_reviews(
+    db: Any,
+    *,
+    connection_id: str,
+    track_id: str,
+    stamp: str,
+    note: str,
+) -> int:
+    rows = db.conn.execute(
+        "SELECT id, revision FROM review_queue WHERE review_kind=? AND connection_id=? "
+        "AND track_id=? AND status='pending' ORDER BY id",
+        (REVIEW_KIND, connection_id, str(track_id)),
+    ).fetchall()
+    resolved = 0
+    for row in rows:
+        cursor = db.conn.execute(
+            "UPDATE review_queue SET status='resolved', resolved_at=?, resolution_note=?, "
+            "revision=? WHERE id=? AND status='pending'",
+            (stamp, note, int(row["revision"] or 1) + 1, row["id"]),
+        )
+        if cursor.rowcount == 1:
+            resolved += 1
+    return resolved
+
+
 def _reconcile_removed_track(
     db: Any,
     *,
@@ -872,7 +984,7 @@ def _reconcile_removed_track(
     item: Dict[str, Any],
     existing: Optional[Dict[str, Any]],
     stamp: str,
-) -> None:
+) -> int:
     try:
         _begin_immediate(db)
         if existing is None:
@@ -903,7 +1015,15 @@ def _reconcile_removed_track(
                 "revision=?, updated_at=? WHERE id=?",
                 (run_id, revision, stamp, existing["id"]),
             )
+        resolved = _resolve_yandex_reviews(
+            db,
+            connection_id=connection_id,
+            track_id=str(item["track_id"]),
+            stamp=stamp,
+            note=REVIEW_NOTE_REMOVED,
+        )
         db.conn.commit()
+        return resolved
     except Exception:
         db.conn.rollback()
         raise
@@ -951,7 +1071,7 @@ def match_favorites(
         item = dict(raw_item)
         state = _state_for_track(db, connection_id, str(item["track_id"]))
         if item["status"] == "removed_from_favorites":
-            _reconcile_removed_track(
+            result["reviews_resolved"] += _reconcile_removed_track(
                 db,
                 run_id=selected_run_id,
                 connection_id=connection_id,
@@ -985,6 +1105,8 @@ def match_favorites(
         recording_id = selected["recording_id"] if selected is not None else None
         file_id = selected["file_id"] if selected is not None else None
         matched_at = stamp if status == "present" else None
+        review_change = None
+        resolved_reviews = 0
         try:
             _begin_immediate(db)
             db.conn.execute(
@@ -1016,10 +1138,33 @@ def match_favorites(
                 selected=selected,
                 stamp=stamp,
             )
+            if status == "uncertain_match":
+                review_change = _upsert_yandex_review(
+                    db,
+                    connection_id=connection_id,
+                    item=item,
+                    reason=reason,
+                    confidence=confidence,
+                    evidence=evidence,
+                    stamp=stamp,
+                )
+            else:
+                resolved_reviews = _resolve_yandex_reviews(
+                    db,
+                    connection_id=connection_id,
+                    track_id=str(item["track_id"]),
+                    stamp=stamp,
+                    note=REVIEW_NOTE_CONFIDENT,
+                )
             db.conn.commit()
         except Exception:
             db.conn.rollback()
             raise
+        if review_change == "created":
+            result["reviews_created"] += 1
+        elif review_change == "updated":
+            result["reviews_updated"] += 1
+        result["reviews_resolved"] += resolved_reviews
         if status == "present":
             result["present"] += 1
         elif status == "missing":

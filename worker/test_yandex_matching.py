@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -1166,10 +1167,17 @@ class FavoritesMatchingTests(unittest.TestCase):
             "SELECT * FROM yandex_track_matches WHERE track_id='101:201'"
         )[0]
         self.assertEqual(changed["uncertain"], 1)
+        self.assertEqual(changed["reviews_created"], 1)
         self.assertEqual(state_changed["revision"], 2)
         item_changed = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        review_before = self.rows(
+            "SELECT * FROM review_queue WHERE review_kind='yandex_match'"
+        )[0]
         repeated = match_favorites(self.db, now=NOW3)
         self.assertEqual(repeated["uncertain"], 1)
+        self.assertEqual(repeated["reviews_created"], 0)
+        self.assertEqual(repeated["reviews_updated"], 0)
+        self.assertEqual(repeated["reviews_resolved"], 0)
         self.assertEqual(
             self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]["revision"],
             2,
@@ -1177,6 +1185,10 @@ class FavoritesMatchingTests(unittest.TestCase):
         self.assertEqual(
             self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0],
             item_changed,
+        )
+        self.assertEqual(
+            self.rows("SELECT * FROM review_queue WHERE id=?", (review_before["id"],))[0],
+            review_before,
         )
 
     def test_historical_snapshot_targets_are_rejected(self):
@@ -1219,6 +1231,258 @@ class FavoritesMatchingTests(unittest.TestCase):
             self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0],
             old_state,
         )
+
+
+    def test_uncertain_match_creates_pending_safe_review(self):
+        local_path = self.seed_local(
+            1,
+            1,
+            title="Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        local_bytes = local_path.read_bytes()
+        recordings_before = self.rows("SELECT * FROM recordings ORDER BY id")
+        files_before = self.rows("SELECT * FROM files ORDER BY id")
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["reviews_created"], 1)
+        self.assertEqual(result["reviews_updated"], 0)
+        self.assertEqual(result["reviews_resolved"], 0)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        reviews = self.rows("SELECT * FROM review_queue WHERE review_kind='yandex_match'")
+        self.assertEqual(len(reviews), 1)
+        review = reviews[0]
+        self.assertEqual(review["reason"], "yandex_match_review")
+        self.assertEqual(review["status"], "pending")
+        self.assertEqual(review["revision"], 1)
+        self.assertEqual(review["sync_item_id"], item["id"])
+        self.assertEqual(review["connection_id"], "default")
+        self.assertEqual(review["track_id"], "101:201")
+        self.assertEqual(review["title"], "Song (Remix)")
+        self.assertEqual(review["artist"], "Artist")
+        self.assertEqual(review["album"], "Album")
+        self.assertIsNone(review["inbox_path"])
+        self.assertIsNone(review["quarantined_path"])
+        self.assertIsNone(review["sha256"])
+        self.assertEqual(review["created_at"], NOW2)
+        self.assertIsNone(review["resolved_at"])
+        details = json.loads(review["details_json"])
+        self.assertEqual(details["review_kind"], "yandex_match")
+        self.assertEqual(details["connection_id"], "default")
+        self.assertEqual(details["track_id"], "101:201")
+        self.assertEqual(details["sync_item_id"], item["id"])
+        self.assertEqual(details["reason_code"], "version_conflict")
+        self.assertEqual(details["match_confidence"], "low")
+        self.assertEqual(details["evidence"]["review_reason"], "version_conflict")
+        self.assertNotIn("1.flac", review["details_json"])
+        self.assertNotIn(str(self.root), review["details_json"])
+        self.assertEqual(local_path.read_bytes(), local_bytes)
+        self.assertEqual(self.rows("SELECT * FROM recordings ORDER BY id"), recordings_before)
+        self.assertEqual(self.rows("SELECT * FROM files ORDER BY id"), files_before)
+
+    def test_review_created_once_and_updated_in_place(self):
+        self.seed_local(
+            1,
+            1,
+            title="Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        first = match_favorites(self.db, now=NOW1)
+        self.assertEqual(first["reviews_created"], 1)
+        review_before = self.rows("SELECT * FROM review_queue WHERE review_kind='yandex_match'")[0]
+        item_first = self.rows("SELECT * FROM sync_item WHERE run_id='sync_first'")[0]
+        repeated = match_favorites(self.db, now=NOW1)
+        self.assertEqual(repeated["reviews_created"], 0)
+        self.assertEqual(repeated["reviews_updated"], 0)
+        self.assertEqual(
+            self.rows("SELECT * FROM review_queue WHERE id=?", (review_before["id"],))[0],
+            review_before,
+        )
+
+        self.seed_local(
+            2,
+            2,
+            title="Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(2),
+        )
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+        updated = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(updated["reviews_created"], 0)
+        self.assertEqual(updated["reviews_updated"], 1)
+        self.assertEqual(updated["reviews_resolved"], 0)
+        reviews = self.rows("SELECT * FROM review_queue WHERE review_kind='yandex_match'")
+        self.assertEqual(len(reviews), 1)
+        review = reviews[0]
+        self.assertEqual(review["id"], review_before["id"])
+        self.assertEqual(review["revision"], 2)
+        self.assertEqual(review["status"], "pending")
+        item_second = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertNotEqual(item_second["id"], item_first["id"])
+        self.assertEqual(review["sync_item_id"], item_second["id"])
+        details = json.loads(review["details_json"])
+        self.assertEqual(details["sync_item_id"], item_second["id"])
+        self.assertEqual(len(details["evidence"]["candidates"]), 2)
+
+        self.seed_snapshot(
+            "sync_other",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            connection_id="other",
+            finished_at=NOW3,
+        )
+        other = match_favorites(self.db, connection_id="other", now=NOW3)
+        self.assertEqual(other["reviews_created"], 1)
+        all_reviews = self.rows("SELECT * FROM review_queue WHERE review_kind='yandex_match' ORDER BY id")
+        self.assertEqual(len(all_reviews), 2)
+        self.assertEqual(
+            (all_reviews[1]["connection_id"], all_reviews[1]["track_id"], all_reviews[1]["revision"]),
+            ("other", "101:201", 1),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.conn.execute(
+                "INSERT INTO review_queue(review_kind, connection_id, track_id, reason, details_json, status, created_at) "
+                "VALUES('yandex_match', 'default', '101:201', 'another_reason', '{}', 'pending', ?)",
+                (NOW3,),
+            )
+        self.db.conn.rollback()
+
+    def test_confident_and_removed_outcomes_resolve_pending_review(self):
+        self.seed_local(
+            1,
+            1,
+            title="Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        review = self.rows("SELECT * FROM review_queue WHERE review_kind='yandex_match'")[0]
+        self.assertEqual(review["status"], "pending")
+
+        self.seed_local(
+            2,
+            2,
+            title="Song (Remix)",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(2),
+        )
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+        confident = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(confident["present"], 1)
+        self.assertEqual(confident["reviews_resolved"], 1)
+        resolved_first = self.rows("SELECT * FROM review_queue WHERE id=?", (review["id"],))[0]
+        self.assertEqual(resolved_first["status"], "resolved")
+        self.assertEqual(resolved_first["resolved_at"], NOW2)
+        self.assertTrue(resolved_first["resolution_note"])
+        self.assertEqual(resolved_first["revision"], 2)
+        item_second = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual((item_second["recording_id"], item_second["file_id"]), (2, 2))
+
+        self.db.conn.execute("UPDATE files SET status='replaced' WHERE id=2")
+        self.db.conn.commit()
+        self.seed_snapshot(
+            "sync_third",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW3,
+        )
+        uncertain_again = match_favorites(self.db, now=NOW3)
+
+        self.assertEqual(uncertain_again["reviews_created"], 1)
+        reviews_after_uncertain = self.rows(
+            "SELECT * FROM review_queue WHERE review_kind='yandex_match' ORDER BY id"
+        )
+        self.assertEqual(len(reviews_after_uncertain), 2)
+        pending_second = reviews_after_uncertain[1]
+        self.assertEqual((pending_second["status"], pending_second["revision"]), ("pending", 1))
+        self.assertEqual(
+            reviews_after_uncertain[0]["status"],
+            "resolved",
+        )
+
+        self.seed_snapshot(
+            "sync_fourth",
+            [{
+                "track_id": "101:201",
+                "title": "Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+                "status": "removed_from_favorites",
+            }],
+            finished_at=NOW4,
+        )
+        removed = match_favorites(self.db, now=NOW4)
+
+        self.assertEqual(removed["processed"], 0)
+        self.assertEqual(removed["reviews_resolved"], 1)
+        resolved_second = self.rows(
+            "SELECT * FROM review_queue WHERE id=?",
+            (pending_second["id"],),
+        )[0]
+        self.assertEqual(resolved_second["status"], "resolved")
+        self.assertEqual(resolved_second["resolved_at"], NOW4)
+        self.assertIn("no longer active", resolved_second["resolution_note"].lower())
 
 
 if __name__ == "__main__":
