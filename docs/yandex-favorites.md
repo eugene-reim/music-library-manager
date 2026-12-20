@@ -2,7 +2,7 @@
 
 `worker/yandex_favorites.py` persists Yandex Music favorites as deterministic snapshots in the existing `sync_run` and `sync_item` tables, computes added, removed, re-added and renamed differences, and exposes manual and scheduled refresh commands. It uses the shared client in `worker/yandex_music_client.py`; see [yandex-music-client.md](yandex-music-client.md) for token sources, masking, typed favorites calls and retry rules.
 
-The engine never deletes, moves or modifies local audio files, catalog rows or files in `library`. Removing a track from Yandex Music favorites is recorded only as a snapshot status change.
+The engine never deletes, moves or modifies local audio files, catalog rows or files in `library`. Removing a track from Yandex Music favorites is recorded only as a snapshot status change. Matching snapshots to local recordings, confidence/evidence, synchronization review and manual invalidation are documented in [yandex-favorites-matching.md](yandex-favorites-matching.md).
 
 ## Scope
 
@@ -16,12 +16,12 @@ Implemented in issue #16:
 
 Not implemented yet:
 
-- local-to-Yandex matching and confidence statuses for active favorites (#17);
+- automatic invocation of matching from the scheduled/API runtime (#19); matching itself is implemented as the standalone `worker/yandex_matching.py` engine and CLI documented in [yandex-favorites-matching.md](yandex-favorites-matching.md);
 - missing-track acquisition or download jobs (#18);
 - HTTP API endpoints, `/api/v1/yandex/sync` jobs and persisted scheduling in the worker/API runtime (#19);
-- web screens for Yandex favorites.
+- web screens for Yandex favorites (#25).
 
-Until #17, new and re-added active favorites are stored with status `missing`; unchanged and renamed active favorites keep the status and links copied from the previous active row.
+Refresh alone stores new and re-added active favorites with status `missing`; unchanged and renamed active favorites keep the status and links copied from the previous active row. Running `match_favorites` or `worker/yandex_matching.py match` evaluates confidence/evidence, updates matched links and sends uncertain cases to review.
 
 ## Snapshot model
 
@@ -118,7 +118,7 @@ Migration `0006_favorites_snapshot` revises `0005_worker_runtime` and adds to `s
 - partial unique index `uq_sync_run_active_favorites` on `sync_run(connection_id)` where `playlist_uuid IS NULL AND status = 'running'`;
 - index `idx_sync_run_favorites` on `sync_run(connection_id, status, started_at)`.
 
-Downgrade drops only these indexes and columns and keeps existing sync rows. The worker `CatalogDB` schema version is now 7 and includes the final sync tables, columns and indexes, with column-ensure compatibility for older worker databases. Back up the catalog database before applying the migration to an existing database.
+Downgrade drops only these indexes and columns and keeps existing sync rows. The worker `CatalogDB` schema was raised to version 7 by this snapshot migration; migration `0007_yandex_matching` described in [yandex-favorites-matching.md](yandex-favorites-matching.md) raises it to version 8. Back up the catalog database before applying migrations to an existing database.
 
 ## Configuration
 

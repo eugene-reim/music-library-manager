@@ -1,6 +1,6 @@
 # Worker
 
-The worker package runs the catalog inbox pipeline, the persisted job runtime and the review job handler. The product worker runs as `music-library-worker` in the existing Compose project `media` under the `mlm-worker` profile. No separate Compose stack is created. The older `music-catalog` service remains the live production writer until an approved cutover; the new worker must not run on the same volumes at the same time. The package also contains the standalone Yandex Music favorites snapshot/diff engine in `worker/yandex_favorites.py`.
+The worker package runs the catalog inbox pipeline, the persisted job runtime and the review job handler. The product worker runs as `music-library-worker` in the existing Compose project `media` under the `mlm-worker` profile. No separate Compose stack is created. The older `music-catalog` service remains the live production writer until an approved cutover; the new worker must not run on the same volumes at the same time. The package also contains the standalone Yandex Music favorites snapshot/diff engine in `worker/yandex_favorites.py` and matching/review engine in `worker/yandex_matching.py`.
 
 ## Pipeline
 
@@ -51,7 +51,7 @@ The worker process holds `/config/catalog-worker.lock` (or `$MUSIC_CONFIG_DIR/ca
 - `quality_upgrades`: queue of Lossy recording upgrades.
 - `review_queue`: records requiring review.
 - `import_history`: operation history.
-- Operational job tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events` and `worker_heartbeats`. Worker schema version is 7; Alembic revision `0005_worker_runtime` adds heartbeats and the active ingest snapshot index, and revision `0006_favorites_snapshot` adds `sync_run.trigger_type`, `sync_run.diff_json` and the favorites active-run indexes. `sync_run` and `sync_item` store playlist monitor and favorites snapshots.
+- Operational job tables: `jobs`, `job_attempts`, `job_events`, `idempotency_keys`, `audit_events` and `worker_heartbeats`. Worker schema version is 8; Alembic revision `0005_worker_runtime` adds heartbeats and the active ingest snapshot index, revision `0006_favorites_snapshot` adds `sync_run.trigger_type`, `sync_run.diff_json` and favorites active-run indexes, and revision `0007_yandex_matching` adds match fields to `sync_item`, `yandex_track_matches`, `yandex_match_invalidations` and synchronization fields/indexes to `review_queue`. `sync_run` and `sync_item` store playlist monitor and favorites snapshots.
 
 ## Commands
 
@@ -106,6 +106,19 @@ python3 worker/yandex_favorites.py run \
 
 `refresh` always performs a manual full refresh and prints a safe JSON diff report; `run` loops on the configured interval until interrupted. Full rules and options are in [yandex-favorites.md](../docs/yandex-favorites.md).
 
+## Yandex Music favorites matching
+
+`worker/yandex_matching.py` matches active favorites to active local recordings using stable Yandex ID links, stored Chromaprint reference, ISRC, metadata, version protection and duration. It writes confidence/evidence to `sync_item` and `yandex_track_matches`, sends ambiguous or conflicting cases to `review_queue` with `review_kind='yandex_match'`, supports idempotent reruns and manual invalidation, and never changes local audio files or catalog recordings/files. Existing file review API/worker actions reject synchronization reviews safely.
+
+```sh
+python3 worker/yandex_matching.py match --connection-id default
+python3 worker/yandex_matching.py invalidate \
+  --connection-id default --track-id 101:201 --recording-id 1 \
+  --note "wrong local copy"
+```
+
+Matching needs no Yandex token. Full rules, schema migration `0007_yandex_matching`, worker schema v8 and evidence fields are in [yandex-favorites-matching.md](../docs/yandex-favorites-matching.md).
+
 ## Quarantine reasons
 
 - `decode_failed`, `fingerprint_failed`, `missing_metadata`, `read_failed`;
@@ -122,7 +135,7 @@ All questionable files remain in `quarantine/<reason>/` with a `.reason.json` fi
 - Cover art is not downloaded automatically yet.
 - The dedicated web review interface is not implemented yet; the review API, `catalog_admin.py` and the `review_queue` table are available.
 - Job handlers exist only for `ingest.process` and `review.apply`; manual retry API and jobs list endpoints are future work.
-- Yandex favorites matching (#17), missing-track acquisition (#18) and API/job scheduler integration (#19) are not implemented yet; the favorites CLI and scheduled loop are standalone and not scheduled in Compose.
+- Yandex Music missing-track acquisition (#18) and API/job scheduler integration (#19) are not implemented yet; the favorites snapshot and matching CLIs are standalone and not scheduled in Compose. Manual synchronization review confirmation UI/API is future work in #19/#25. See [yandex-favorites-matching.md](../docs/yandex-favorites-matching.md).
 - Existing `library` files are indexed on first launch without MusicBrainz requests.
 
 ## Rollback

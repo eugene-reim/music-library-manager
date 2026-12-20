@@ -2,7 +2,7 @@
 
 A local assistant service for a home music library: cataloging, metadata validation, quality control, Yandex Music favorites synchronization and a web interface.
 
-Status: foundation stage. The repository contains the current catalog worker with tested metadata validation, MusicBrainz confidence decisions, English/Russian version classification, protected variant review, configurable duplicate detection/recomputation, quality passport/upgrade queue and a persisted retry/lease job runtime with heartbeat health, the standalone Yandex Music playlist monitor and favorites snapshot/diff engine, the backend FastAPI foundation with catalog schema migrations and import review API/worker workflow, the initial SvelteKit `frontend` package, a single-container runtime image with a Compose fragment for the existing `media` project, CI with Python/frontend checks and secret scanning, and documentation for the target product. Full product screens and the target API are not implemented yet.
+Status: foundation stage. The repository contains the current catalog worker with tested metadata validation, MusicBrainz confidence decisions, English/Russian version classification, protected variant review, configurable duplicate detection/recomputation, quality passport/upgrade queue and a persisted retry/lease job runtime with heartbeat health, the standalone Yandex Music playlist monitor, favorites snapshot/diff engine and favorites matching/review engine, the backend FastAPI foundation with catalog schema migrations and import review API/worker workflow, the initial SvelteKit `frontend` package, a single-container runtime image with a Compose fragment for the existing `media` project, CI with Python/frontend checks and secret scanning, and documentation for the target product. Full product screens and the target API are not implemented yet.
 
 ## What the product should do
 
@@ -74,6 +74,7 @@ Rules: [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md).
 - [docs/yandex-music-client.md](docs/yandex-music-client.md)
 - [docs/yandex-playlist-monitor.md](docs/yandex-playlist-monitor.md)
 - [docs/yandex-favorites.md](docs/yandex-favorites.md)
+- [docs/yandex-favorites-matching.md](docs/yandex-favorites-matching.md)
 - [backend/README.md](backend/README.md)
 - [frontend/README.md](frontend/README.md)
 - [ADR 0001: technology baseline](docs/decisions/0001-technology-baseline.md)
