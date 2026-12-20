@@ -605,6 +605,7 @@ CREATE TABLE IF NOT EXISTS yandex_track_matches (
     match_reason_code TEXT,
     match_evidence_json TEXT NOT NULL DEFAULT '{}',
     metadata_hash TEXT,
+    candidate_pool_hash TEXT,
     reference_fingerprint BLOB,
     fingerprint_algorithm INTEGER,
     last_run_id TEXT REFERENCES sync_run(id) ON DELETE SET NULL,
@@ -956,6 +957,7 @@ class CatalogDB:
             "yandex_track_matches": {
                 "stable_recording_id": "stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL",
                 "stable_file_id": "stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL",
+                "candidate_pool_hash": "candidate_pool_hash TEXT",
             },
         }
         for table, columns in additions.items():

@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -168,6 +169,45 @@ def _load_invalidations(db: Any, connection_id: str) -> set[Tuple[str, int]]:
         (connection_id,),
     ).fetchall()
     return {(str(row["track_id"]), int(row["recording_id"])) for row in rows}
+
+
+def _candidate_pool_hash(
+    candidates: Sequence[Dict[str, Any]],
+    config: DuplicateConfig,
+) -> str:
+    records = []
+    for candidate in candidates:
+        raw_fingerprint = candidate.get("fingerprint") or b""
+        records.append({
+            "recording_id": candidate["recording_id"],
+            "file_id": candidate["file_id"],
+            "title": candidate["title"],
+            "base_title": candidate["base_title"],
+            "version_type": candidate["version_type"],
+            "version_flags": list(candidate["version_flags"]),
+            "artists": list(candidate["artists"]),
+            "duration_ms": candidate["duration_ms"],
+            "isrc": candidate["isrc"],
+            "fingerprint_sha256": hashlib.sha256(bytes(raw_fingerprint)).hexdigest(),
+            "fingerprint_algorithm": candidate["fingerprint_algorithm"],
+        })
+    records.sort(key=lambda item: (item["recording_id"], item["file_id"]))
+    payload = {
+        "candidates": records,
+        "config": {
+            "max_offset": config.max_offset,
+            "coarse_step": config.coarse_step,
+            "min_length_ratio": config.min_length_ratio,
+            "coarse_similarity": config.coarse_similarity,
+            "min_overlap_ratio": config.min_overlap_ratio,
+            "min_overlap_frames": config.min_overlap_frames,
+            "coverage_penalty": config.coverage_penalty,
+            "similar_audio_similarity": config.similar_audio_similarity,
+            "duplicate_similarity": config.duplicate_similarity,
+            "duplicate_coverage": config.duplicate_coverage,
+        },
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def _candidate_relation(
@@ -754,6 +794,7 @@ def _upsert_track_state(
     evidence_json: str,
     selected: Optional[Dict[str, Any]],
     stamp: str,
+    candidate_pool_hash: Optional[str] = None,
 ) -> None:
     existing = db.conn.execute(
         "SELECT * FROM yandex_track_matches WHERE connection_id=? AND track_id=?",
@@ -780,9 +821,9 @@ def _upsert_track_state(
         db.conn.execute(
             "INSERT INTO yandex_track_matches(connection_id, track_id, status, recording_id, "
             "file_id, stable_recording_id, stable_file_id, match_confidence, match_reason_code, "
-            "match_evidence_json, metadata_hash, reference_fingerprint, fingerprint_algorithm, "
-            "last_run_id, revision, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+            "match_evidence_json, metadata_hash, candidate_pool_hash, reference_fingerprint, "
+            "fingerprint_algorithm, last_run_id, revision, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
             (
                 connection_id,
                 str(item["track_id"]),
@@ -795,6 +836,7 @@ def _upsert_track_state(
                 reason_code,
                 evidence_json,
                 item["metadata_hash"],
+                candidate_pool_hash,
                 reference_fingerprint,
                 fingerprint_algorithm,
                 run_id,
@@ -835,8 +877,9 @@ def _upsert_track_state(
     db.conn.execute(
         "UPDATE yandex_track_matches SET status=?, recording_id=?, file_id=?, "
         "stable_recording_id=?, stable_file_id=?, match_confidence=?, match_reason_code=?, "
-        "match_evidence_json=?, metadata_hash=?, reference_fingerprint=?, "
-        "fingerprint_algorithm=?, last_run_id=?, revision=?, updated_at=? WHERE id=?",
+        "match_evidence_json=?, metadata_hash=?, candidate_pool_hash=?, "
+        "reference_fingerprint=?, fingerprint_algorithm=?, last_run_id=?, revision=?, "
+        "updated_at=? WHERE id=?",
         (
             status,
             recording_id,
@@ -847,6 +890,7 @@ def _upsert_track_state(
             reason_code,
             evidence_json,
             item["metadata_hash"],
+            candidate_pool_hash if candidate_pool_hash is not None else existing["candidate_pool_hash"],
             reference_fingerprint,
             fingerprint_algorithm,
             run_id,
@@ -1127,6 +1171,7 @@ def match_favorites(
     candidates = _load_local_candidates(db)
     invalidations = _load_invalidations(db, connection_id)
     config = DuplicateConfig.from_env()
+    pool_hash = _candidate_pool_hash(candidates, config)
     items = db.conn.execute(
         "SELECT * FROM sync_item WHERE run_id=? ORDER BY COALESCE(position, 0), id",
         (selected_run_id,),
@@ -1163,6 +1208,7 @@ def match_favorites(
             and str(state.get("last_run_id") or "") == selected_run_id
             and str(state.get("status") or "") == str(item["status"])
             and item["status"] in ("present", "missing", "uncertain_match")
+            and state.get("candidate_pool_hash") == pool_hash
             and _state_matches_item_input(state, item)
         ):
             result["processed"] += 1
@@ -1233,6 +1279,7 @@ def match_favorites(
                 evidence_json=evidence_json,
                 selected=selected,
                 stamp=stamp,
+                candidate_pool_hash=pool_hash,
             )
             if status == "uncertain_match":
                 review_change = _upsert_yandex_review(
@@ -1438,6 +1485,7 @@ def invalidate_favorite_match(
     stamp = now or now_iso()
     candidates = _load_local_candidates(db)
     config = DuplicateConfig.from_env()
+    pool_hash = _candidate_pool_hash(candidates, config)
     try:
         _begin_immediate(db)
         created = _write_invalidation(
@@ -1484,8 +1532,6 @@ def invalidate_favorite_match(
                 if clear_stable:
                     eval_state["stable_recording_id"] = None
                     eval_state["stable_file_id"] = None
-            if eval_state is not None and not source_matches:
-                eval_state = None
         invalidated_recordings = {
             int(row["recording_id"])
             for row in db.conn.execute(
@@ -1537,6 +1583,7 @@ def invalidate_favorite_match(
             evidence_json=evidence_json,
             selected=selected,
             stamp=stamp,
+            candidate_pool_hash=pool_hash,
         )
         if status == "uncertain_match":
             _upsert_yandex_review(

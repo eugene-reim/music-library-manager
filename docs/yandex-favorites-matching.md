@@ -42,6 +42,8 @@ Present matches store `recording_id` and `file_id`. Missing, uncertain and inval
 
 `stable_recording_id` and `stable_file_id` preserve the non-invalidated stable Yandex link separately from outcome links. They survive uncertain/conflict outcomes, follow an active file replacement for the same recording, and are cleared on manual invalidation of that source recording. `recording_id` and `file_id` remain the current accepted outcome links and are NULL for uncertain, missing and removed outcomes.
 
+`candidate_pool_hash` records the active local candidate pool and matching thresholds used for the latest outcome. Repeated matching on the same snapshot is a no-op only when the favorite item metadata and this candidate pool are unchanged, so local library changes still trigger re-evaluation on the same snapshot.
+
 A confident match stores the matched local active file fingerprint and algorithm in `reference_fingerprint` and `fingerprint_algorithm`. This reference is not a fingerprint from Yandex. It is a local Chromaprint captured from a previously confident match for the same stable Yandex track, so later matching can recover when tags or the active file change.
 
 `yandex_match_invalidations` is append-only rejection history keyed uniquely by `(connection_id, track_id, recording_id)` with optional `file_id`, note and creation time. Matching skips invalidated recordings for that track only.
