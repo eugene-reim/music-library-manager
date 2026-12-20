@@ -2,7 +2,8 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from catalog_core import classify_version, norm_text, now_iso
+from catalog_core import classify_version, fingerprint_from_raw, norm_text, now_iso
+from duplicate_service import DuplicateConfig, compare_fingerprints
 
 CONNECTION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 DURATION_TOLERANCE_MS = 2000
@@ -65,6 +66,49 @@ def _duration_ms_from_seconds(value: Any) -> Optional[int]:
         return int(round(float(value) * 1000.0))
     except (TypeError, ValueError):
         return None
+
+
+def _compare_reference_fingerprint(
+    reference: Any,
+    candidate: Any,
+    config: DuplicateConfig,
+) -> Optional[Dict[str, Any]]:
+    if not reference or not candidate:
+        return None
+    try:
+        left = fingerprint_from_raw(reference)
+        right = fingerprint_from_raw(candidate)
+        if left.size == 0 or right.size == 0:
+            return None
+        return compare_fingerprints(left, right, config=config)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _candidate_summaries(
+    entries: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    *,
+    selected_id: Optional[int] = None,
+    rejected_reason: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    summaries: List[Dict[str, Any]] = []
+    seen = set()
+    for candidate, relation in entries:
+        recording_id = candidate["recording_id"]
+        if recording_id in seen:
+            continue
+        seen.add(recording_id)
+        selected = recording_id == selected_id
+        reason = None if selected else (rejected_reason or "not_selected")
+        summaries.append(
+            _candidate_safe_summary(
+                candidate,
+                relation,
+                selected=selected,
+                rejected_reason=reason,
+            )
+        )
+    return summaries
 
 
 def _begin_immediate(db: Any) -> None:
@@ -223,7 +267,17 @@ def _evaluate_item(
     item: Dict[str, Any],
     candidates: Sequence[Dict[str, Any]],
     invalidated_recordings: set[int],
+    *,
+    state: Optional[Dict[str, Any]] = None,
+    config: Optional[DuplicateConfig] = None,
 ) -> Tuple[str, str, str, Optional[Dict[str, Any]], Dict[str, Any], int]:
+    config = config or DuplicateConfig()
+    reference = state.get("reference_fingerprint") if state is not None else None
+    if reference is not None and len(reference) == 0:
+        reference = None
+    reference_algorithm = (
+        state.get("fingerprint_algorithm") if state is not None else None
+    )
     title = str(item["title"] or "")
     raw_artists = _artists_from_item(item)
     target_artists_norm = _native_artists(raw_artists)
@@ -294,15 +348,40 @@ def _evaluate_item(
         return "uncertain_match", UNCERTAIN_LOW, reason, None, evidence, 0
 
     near: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    available_candidates: List[Dict[str, Any]] = []
+    relations: Dict[int, Dict[str, Any]] = {}
     invalidated_skipped = 0
     for candidate in candidates:
         if candidate["recording_id"] in invalidated_recordings:
             invalidated_skipped += 1
             continue
         relation = _candidate_relation(target, candidate)
-        if not _candidate_is_near(target, candidate, relation):
-            continue
-        near.append((candidate, relation))
+        available_candidates.append(candidate)
+        relations[candidate["recording_id"]] = relation
+        if _candidate_is_near(target, candidate, relation):
+            near.append((candidate, relation))
+
+    fingerprint_comparisons: Dict[int, Dict[str, Any]] = {}
+    best_fingerprint = None
+    if reference is not None:
+        for candidate in available_candidates:
+            comparison = _compare_reference_fingerprint(
+                reference,
+                candidate["fingerprint"],
+                config,
+            )
+            if comparison is None:
+                continue
+            fingerprint_comparisons[candidate["recording_id"]] = comparison
+            if best_fingerprint is None or comparison["score"] > best_fingerprint["score"]:
+                best_fingerprint = comparison
+        evidence_base["signals"]["fingerprint"] = {
+            "available": True,
+            "similarity": best_fingerprint["similarity"] if best_fingerprint else None,
+            "coverage": best_fingerprint["coverage"] if best_fingerprint else None,
+            "offset_frames": best_fingerprint["offset_frames"] if best_fingerprint else None,
+            "algorithm": reference_algorithm,
+        }
 
     strong: Dict[int, Tuple[Dict[str, Any], Dict[str, Any], str]] = {}
     for candidate, relation in near:
@@ -328,6 +407,180 @@ def _evaluate_item(
             method = "metadata_exact"
         if method:
             strong[candidate["recording_id"]] = (candidate, relation, method)
+
+    state_recording_id = (
+        int(state["recording_id"])
+        if state is not None and state.get("recording_id") is not None
+        else None
+    )
+    if state_recording_id is not None and state_recording_id not in invalidated_recordings:
+        linked = next(
+            (
+                candidate
+                for candidate in available_candidates
+                if candidate["recording_id"] == state_recording_id
+            ),
+            None,
+        )
+        if linked is not None:
+            linked_relation = relations[state_recording_id]
+            linked_fp_bad = False
+            if reference is not None:
+                linked_cmp = fingerprint_comparisons.get(state_recording_id)
+                linked_fp_bad = (
+                    linked_cmp is None
+                    or linked_cmp["similarity"] < config.duplicate_similarity
+                    or linked_cmp["coverage"] < config.duplicate_coverage
+                )
+            entries = list(near)
+            if not any(
+                candidate["recording_id"] == state_recording_id
+                for candidate, _relation in entries
+            ):
+                entries.append((linked, linked_relation))
+            if linked_relation["version_fields_match"] and not linked_fp_bad:
+                evidence = {
+                    **evidence_base,
+                    "signals": {
+                        **evidence_base["signals"],
+                        "yandex_id": True,
+                        "isrc": {
+                            "target": target["isrc"],
+                            "matched": bool(linked_relation["isrc_exact"]),
+                            "conflict": bool(linked_relation["isrc_conflict"]),
+                        },
+                        "metadata": {
+                            "title_match": bool(linked_relation["title_match"]),
+                            "base_title_match": bool(linked_relation["base_title_match"]),
+                            "artist_match": bool(linked_relation["artist_match"]),
+                            "artist_overlap": bool(linked_relation["artist_overlap"]),
+                            "version_compatible": True,
+                        },
+                        "duration_delta_ms": linked_relation["duration_delta"],
+                    },
+                    "candidates": _candidate_summaries(
+                        entries,
+                        selected_id=state_recording_id,
+                    ),
+                    "selected": {
+                        "recording_id": linked["recording_id"],
+                        "file_id": linked["file_id"],
+                    },
+                    "review_reason": None,
+                }
+                return (
+                    "present",
+                    "high",
+                    "yandex_id_match",
+                    linked,
+                    evidence,
+                    invalidated_skipped,
+                )
+            reason = "linked_candidate_conflict"
+            evidence = {
+                **evidence_base,
+                "signals": {
+                    **evidence_base["signals"],
+                    "yandex_id": True,
+                    "isrc": {
+                        "target": target["isrc"],
+                        "matched": bool(linked_relation["isrc_exact"]),
+                        "conflict": bool(linked_relation["isrc_conflict"]),
+                    },
+                    "metadata": {
+                        "title_match": bool(linked_relation["title_match"]),
+                        "base_title_match": bool(linked_relation["base_title_match"]),
+                        "artist_match": bool(linked_relation["artist_match"]),
+                        "artist_overlap": bool(linked_relation["artist_overlap"]),
+                        "version_compatible": bool(linked_relation["version_fields_match"]),
+                    },
+                    "duration_delta_ms": linked_relation["duration_delta"],
+                },
+                "candidates": _candidate_summaries(
+                    entries,
+                    rejected_reason=reason,
+                ),
+                "selected": None,
+                "review_reason": reason,
+            }
+            return (
+                "uncertain_match",
+                UNCERTAIN_LOW,
+                reason,
+                None,
+                evidence,
+                invalidated_skipped,
+            )
+
+    fp_strong: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    fp_conflicts: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    if reference is not None:
+        for candidate in available_candidates:
+            comparison = fingerprint_comparisons.get(candidate["recording_id"])
+            if comparison is None:
+                continue
+            if (
+                comparison["similarity"] < config.duplicate_similarity
+                or comparison["coverage"] < config.duplicate_coverage
+            ):
+                continue
+            relation = relations[candidate["recording_id"]]
+            if relation["version_fields_match"]:
+                fp_strong.append((candidate, relation))
+            else:
+                fp_conflicts.append((candidate, relation))
+    for candidate, relation in fp_strong:
+        recording_id = candidate["recording_id"]
+        strong[recording_id] = (candidate, relation, "fingerprint_match")
+        if not any(
+            near_candidate["recording_id"] == recording_id
+            for near_candidate, _near_relation in near
+        ):
+            near.append((candidate, relation))
+
+    if fp_conflicts:
+        conflict_relation = fp_conflicts[0][1]
+        if not strong:
+            reason = "version_conflict"
+        else:
+            reason = "conflicting_signals"
+        entries = list(near)
+        for candidate, relation in fp_conflicts:
+            if not any(
+                near_candidate["recording_id"] == candidate["recording_id"]
+                for near_candidate, _near_relation in entries
+            ):
+                entries.append((candidate, relation))
+        evidence = {
+            **evidence_base,
+            "signals": {
+                **evidence_base["signals"],
+                "isrc": {
+                    "target": target["isrc"],
+                    "matched": any(rel["isrc_exact"] for _, rel in entries),
+                    "conflict": any(rel["isrc_conflict"] for _, rel in entries),
+                },
+                "metadata": {
+                    "title_match": bool(conflict_relation["title_match"]),
+                    "base_title_match": bool(conflict_relation["base_title_match"]),
+                    "artist_match": bool(conflict_relation["artist_match"]),
+                    "artist_overlap": bool(conflict_relation["artist_overlap"]),
+                    "version_compatible": bool(conflict_relation["version_fields_match"]),
+                },
+                "duration_delta_ms": conflict_relation["duration_delta"],
+            },
+            "candidates": _candidate_summaries(entries, rejected_reason=reason),
+            "selected": None,
+            "review_reason": reason,
+        }
+        return (
+            "uncertain_match",
+            UNCERTAIN_LOW,
+            reason,
+            None,
+            evidence,
+            invalidated_skipped,
+        )
 
     summary_candidates: List[Dict[str, Any]] = []
     if len(strong) == 1:
@@ -507,15 +760,21 @@ def _upsert_track_state(
         item["metadata_hash"],
     )
     if existing is None:
+        reference_fingerprint = selected.get("fingerprint") if selected is not None else None
+        fingerprint_algorithm = (
+            selected.get("fingerprint_algorithm") if selected is not None else None
+        )
         db.conn.execute(
             "INSERT INTO yandex_track_matches(connection_id, track_id, status, recording_id, "
             "file_id, match_confidence, match_reason_code, match_evidence_json, metadata_hash, "
-            "last_run_id, revision, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?)",
+            "reference_fingerprint, fingerprint_algorithm, last_run_id, revision, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
             (
                 connection_id,
                 str(item["track_id"]),
                 *values,
+                reference_fingerprint,
+                fingerprint_algorithm,
                 run_id,
                 stamp,
                 stamp,
@@ -533,11 +792,30 @@ def _upsert_track_state(
     )
     changed = existing_values != values
     revision = int(existing["revision"] or 1) + (1 if changed else 0)
+    reference_fingerprint = (
+        selected.get("fingerprint")
+        if selected is not None
+        else existing["reference_fingerprint"]
+    )
+    fingerprint_algorithm = (
+        selected.get("fingerprint_algorithm")
+        if selected is not None
+        else existing["fingerprint_algorithm"]
+    )
     db.conn.execute(
         "UPDATE yandex_track_matches SET status=?, recording_id=?, file_id=?, "
         "match_confidence=?, match_reason_code=?, match_evidence_json=?, metadata_hash=?, "
-        "last_run_id=?, revision=?, updated_at=? WHERE id=?",
-        (*values, run_id, revision, stamp, existing["id"]),
+        "reference_fingerprint=?, fingerprint_algorithm=?, last_run_id=?, revision=?, updated_at=? "
+        "WHERE id=?",
+        (
+            *values,
+            reference_fingerprint,
+            fingerprint_algorithm,
+            run_id,
+            revision,
+            stamp,
+            existing["id"],
+        ),
     )
 
 
@@ -574,6 +852,63 @@ def _refresh_run_counts(db: Any, run_id: str) -> None:
     )
 
 
+def _state_for_track(
+    db: Any,
+    connection_id: str,
+    track_id: str,
+) -> Optional[Dict[str, Any]]:
+    row = db.conn.execute(
+        "SELECT * FROM yandex_track_matches WHERE connection_id=? AND track_id=?",
+        (connection_id, str(track_id)),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _reconcile_removed_track(
+    db: Any,
+    *,
+    run_id: str,
+    connection_id: str,
+    item: Dict[str, Any],
+    existing: Optional[Dict[str, Any]],
+    stamp: str,
+) -> None:
+    try:
+        _begin_immediate(db)
+        if existing is None:
+            db.conn.execute(
+                "INSERT INTO yandex_track_matches(connection_id, track_id, status, recording_id, "
+                "file_id, match_confidence, match_reason_code, match_evidence_json, metadata_hash, "
+                "last_run_id, revision, created_at, updated_at) "
+                "VALUES(?,?,'removed',?,?,?,?,?,?,?,1,?,?)",
+                (
+                    connection_id,
+                    str(item["track_id"]),
+                    item["recording_id"],
+                    item["file_id"],
+                    item["match_confidence"],
+                    item["match_reason_code"],
+                    item["match_evidence_json"] or "{}",
+                    item["metadata_hash"],
+                    run_id,
+                    stamp,
+                    stamp,
+                ),
+            )
+        else:
+            changed = existing["status"] != "removed"
+            revision = int(existing["revision"] or 1) + (1 if changed else 0)
+            db.conn.execute(
+                "UPDATE yandex_track_matches SET status='removed', last_run_id=?, "
+                "revision=?, updated_at=? WHERE id=?",
+                (run_id, revision, stamp, existing["id"]),
+            )
+        db.conn.commit()
+    except Exception:
+        db.conn.rollback()
+        raise
+
+
 def match_favorites(
     db: Any,
     *,
@@ -595,6 +930,7 @@ def match_favorites(
     stamp = now or now_iso()
     candidates = _load_local_candidates(db)
     invalidations = _load_invalidations(db, connection_id)
+    config = DuplicateConfig.from_env()
     items = db.conn.execute(
         "SELECT * FROM sync_item WHERE run_id=? ORDER BY COALESCE(position, 0), id",
         (selected_run_id,),
@@ -613,17 +949,35 @@ def match_favorites(
     }
     for raw_item in items:
         item = dict(raw_item)
-        if item["status"] in ("removed_from_favorites", "source_unavailable"):
+        state = _state_for_track(db, connection_id, str(item["track_id"]))
+        if item["status"] == "removed_from_favorites":
+            _reconcile_removed_track(
+                db,
+                run_id=selected_run_id,
+                connection_id=connection_id,
+                item=item,
+                existing=state,
+                stamp=stamp,
+            )
+            continue
+        if item["status"] == "source_unavailable":
             continue
         invalidated_recordings = {
             recording_id
             for track_id, recording_id in invalidations
             if track_id == str(item["track_id"])
         }
+        evaluation_state = (
+            state
+            if state is not None and state.get("last_run_id") != selected_run_id
+            else None
+        )
         status, confidence, reason, selected, evidence, skipped = _evaluate_item(
             item,
             candidates,
             invalidated_recordings,
+            state=evaluation_state,
+            config=config,
         )
         result["processed"] += 1
         result["invalidated_skipped"] += skipped

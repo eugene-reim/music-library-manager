@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 from catalog_core import CatalogDB, classify_version, make_version_key, norm_text
 from yandex_favorites import refresh_favorites
 from yandex_matching import match_favorites
@@ -12,6 +13,7 @@ from yandex_music_client import Track
 NOW1 = "2026-01-01T00:00:00+00:00"
 NOW2 = "2026-01-01T01:00:00+00:00"
 NOW3 = "2026-01-01T02:00:00+00:00"
+NOW4 = "2026-01-01T03:00:00+00:00"
 
 
 class FakeFavoritesClient:
@@ -42,6 +44,11 @@ def make_track(
         available=available,
         isrc=isrc,
     )
+
+
+def fingerprint_bytes(seed=1):
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 2**32, size=800, dtype=np.uint32).tobytes()
 
 
 class FavoritesMatchingTests(unittest.TestCase):
@@ -147,6 +154,43 @@ class FavoritesMatchingTests(unittest.TestCase):
                 relative_path,
                 f"sha-{file_id}",
                 raw_fingerprint,
+                duration_sec,
+                NOW1,
+            ),
+        )
+        self.db.conn.commit()
+        return local_path
+
+    def add_replacement_file(
+        self,
+        recording_id,
+        new_file_id,
+        *,
+        old_file_id,
+        fingerprint,
+        duration_sec=200.0,
+    ):
+        self.db.conn.execute(
+            "UPDATE files SET status='replaced' WHERE id=?",
+            (old_file_id,),
+        )
+        relative_path = f"Artist/Album/{new_file_id}.flac"
+        local_path = self.root / relative_path
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_bytes(f"audio-bytes-{new_file_id}".encode("utf-8"))
+        self.db.conn.execute(
+            "INSERT INTO files(id, recording_id, release_id, path, source_path, sha256, "
+            "fingerprint, fingerprint_algorithm, codec, bitrate, sample_rate, bit_depth, "
+            "duration, quality_rank, lossless, quality_label, status, source_type, source_url, imported_at) "
+            "VALUES(?,?,NULL,?,?,?,?,2,'flac',NULL,44100,16,?,2,1,'lossless_16_or_unknown',"
+            "'active',NULL,NULL,?)",
+            (
+                new_file_id,
+                recording_id,
+                relative_path,
+                relative_path,
+                f"sha-{new_file_id}",
+                fingerprint,
                 duration_sec,
                 NOW1,
             ),
@@ -310,6 +354,7 @@ class FavoritesMatchingTests(unittest.TestCase):
         self.assertEqual(evidence["selected"], {"recording_id": 1, "file_id": 1})
         self.assertEqual(evidence["signals"]["duration_delta_ms"], 500)
         self.assertTrue(evidence["signals"]["metadata"]["title_match"])
+        self.assertFalse(evidence["signals"]["fingerprint"]["available"])
         self.assertNotIn("1.flac", item["match_evidence_json"])
         self.assertNotIn(str(self.root), item["match_evidence_json"])
         state = self.rows("SELECT * FROM yandex_track_matches WHERE connection_id='default' AND track_id='101:201'")[0]
@@ -663,6 +708,517 @@ class FavoritesMatchingTests(unittest.TestCase):
         self.assertEqual(new_item["match_evidence_json"], "{}")
         self.assertIsNone(new_item["matched_at"])
         self.assertIsNone(new_item["match_invalidated_at"])
+
+
+    def test_stable_link_reused_across_snapshot(self):
+        base = fingerprint_bytes(1)
+        self.seed_local(
+            1,
+            1,
+            title="Stable Song",
+            artists=["Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Stable Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        first = match_favorites(self.db, now=NOW1)
+
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(first["present"], 1)
+        self.assertEqual(state["match_reason_code"], "metadata_exact")
+        self.assertEqual(state["reference_fingerprint"], base)
+        self.assertEqual(state["fingerprint_algorithm"], 2)
+
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Stable Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+        second = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(second["run_id"], "sync_second")
+        self.assertEqual(second["present"], 1)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (1, 1))
+        self.assertEqual(item["match_reason_code"], "yandex_id_match")
+        self.assertEqual(item["match_confidence"], "high")
+        evidence = json.loads(item["match_evidence_json"])
+        self.assertTrue(evidence["signals"]["yandex_id"])
+        self.assertEqual(evidence["selected"], {"recording_id": 1, "file_id": 1})
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["match_reason_code"], "yandex_id_match")
+        self.assertEqual(state["revision"], 2)
+
+    def test_stable_link_follows_recording_active_file_replacement(self):
+        base = fingerprint_bytes(1)
+        self.seed_local(
+            1,
+            1,
+            title="Replacement Song",
+            artists=["Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Replacement Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        self.add_replacement_file(
+            1,
+            2,
+            old_file_id=1,
+            fingerprint=base,
+        )
+
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Replacement Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["present"], 1)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (1, 2))
+        self.assertEqual(item["match_reason_code"], "yandex_id_match")
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual((state["recording_id"], state["file_id"]), (1, 2))
+
+    def test_stable_link_conflict_does_not_fall_through(self):
+        self.seed_local(
+            1,
+            1,
+            title="Linked Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_local(
+            2,
+            2,
+            title="Linked Song (Remix)",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(2),
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Linked Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        first = match_favorites(self.db, now=NOW1)
+        self.assertEqual(first["present"], 1)
+        state_before = self.rows(
+            "SELECT * FROM yandex_track_matches WHERE track_id='101:201'"
+        )[0]
+        self.assertEqual((state_before["recording_id"], state_before["file_id"]), (1, 1))
+
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Linked Song (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["uncertain"], 1)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual(item["status"], "uncertain_match")
+        self.assertEqual(item["match_confidence"], "low")
+        self.assertEqual(item["match_reason_code"], "linked_candidate_conflict")
+        self.assertIsNone(item["recording_id"])
+        self.assertIsNone(item["file_id"])
+        self.assertNotEqual(item["recording_id"], 2)
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["status"], "uncertain_match")
+        self.assertIsNone(state["recording_id"])
+        self.assertEqual(state["reference_fingerprint"], fingerprint_bytes(1))
+
+    def test_reference_fingerprint_matches_after_metadata_change(self):
+        base = fingerprint_bytes(1)
+        self.seed_local(
+            1,
+            1,
+            title="Old Tag",
+            artists=["Old Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Old Tag",
+                "artists": ["Old Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["reference_fingerprint"], base)
+        self.db.conn.execute("UPDATE files SET status='replaced' WHERE id=1")
+        self.db.conn.commit()
+        self.seed_local(
+            2,
+            2,
+            title="New Tag",
+            artists=["New Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Completely Different",
+                "artists": ["Someone Else"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["present"], 1)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (2, 2))
+        self.assertEqual(item["match_confidence"], "high")
+        self.assertEqual(item["match_reason_code"], "fingerprint_match")
+        evidence = json.loads(item["match_evidence_json"])
+        self.assertTrue(evidence["signals"]["fingerprint"]["available"])
+        self.assertEqual(evidence["signals"]["fingerprint"]["similarity"], 1.0)
+        self.assertEqual(evidence["signals"]["fingerprint"]["coverage"], 1.0)
+
+    def test_reference_fingerprint_unrelated_falls_back_to_metadata(self):
+        base = fingerprint_bytes(1)
+        other = fingerprint_bytes(2)
+        self.seed_local(
+            1,
+            1,
+            title="Seed Song",
+            artists=["Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Seed Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        self.db.conn.execute("UPDATE files SET status='replaced' WHERE id=1")
+        self.db.conn.commit()
+        self.seed_local(
+            2,
+            2,
+            title="Fallback Song",
+            artists=["Artist"],
+            fingerprint=other,
+        )
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Fallback Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["present"], 1)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (2, 2))
+        self.assertEqual(item["match_reason_code"], "metadata_exact")
+
+    def test_fingerprint_match_with_version_conflict_enters_review(self):
+        base = fingerprint_bytes(1)
+        self.seed_local(
+            1,
+            1,
+            title="Seed Song",
+            artists=["Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "Seed Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        self.db.conn.execute("UPDATE files SET status='replaced' WHERE id=1")
+        self.db.conn.commit()
+        self.seed_local(
+            2,
+            2,
+            title="Different Version",
+            artists=["Artist"],
+            fingerprint=base,
+        )
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "Different Version (Remix)",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["uncertain"], 1)
+        item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_second'")[0]
+        self.assertEqual(item["status"], "uncertain_match")
+        self.assertEqual(item["match_confidence"], "low")
+        self.assertEqual(item["match_reason_code"], "version_conflict")
+        self.assertIsNone(item["recording_id"])
+        self.assertIsNone(item["file_id"])
+
+    def test_multiple_favorites_can_match_same_recording(self):
+        self.seed_local(
+            1,
+            1,
+            title="Shared Favorite",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [
+                {
+                    "track_id": "101:201",
+                    "title": "Shared Favorite",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+                {
+                    "track_id": "102:202",
+                    "title": "Shared Favorite",
+                    "artists": ["Artist"],
+                    "duration_ms": 200000,
+                },
+            ],
+        )
+
+        result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(result["present"], 2)
+        items = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run' ORDER BY position")
+        self.assertEqual([(row["recording_id"], row["file_id"]) for row in items], [(1, 1), (1, 1)])
+        states = self.rows(
+            "SELECT * FROM yandex_track_matches ORDER BY track_id"
+        )
+        self.assertEqual([row["track_id"] for row in states], ["101:201", "102:202"])
+        self.assertTrue(all(row["status"] == "present" for row in states))
+
+    def test_removed_favorite_sets_state_removed_and_keeps_history(self):
+        self.seed_local(
+            1,
+            1,
+            title="Keep Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        first = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Keep Song", artists=("Artist",))]),
+            now=NOW1,
+        )
+        match_favorites(self.db, now=NOW2)
+        before = self.rows("SELECT * FROM sync_item WHERE run_id=?", (first["run_id"],))[0]
+        self.assertEqual(before["status"], "present")
+
+        second = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([]),
+            now=NOW2,
+        )
+        removed_item = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? AND track_id='101:201'",
+            (second["run_id"],),
+        )[0]
+        self.assertEqual(removed_item["status"], "removed_from_favorites")
+        self.assertEqual((removed_item["recording_id"], removed_item["file_id"]), (1, 1))
+        self.assertEqual(removed_item["match_confidence"], "high")
+        self.assertEqual(removed_item["match_reason_code"], "metadata_exact")
+
+        removed_result = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(removed_result["processed"], 0)
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["status"], "removed")
+        self.assertEqual((state["recording_id"], state["file_id"]), (1, 1))
+        self.assertEqual(state["reference_fingerprint"], fingerprint_bytes(1))
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_item WHERE run_id=? AND track_id='101:201'", (second["run_id"],))[0],
+            removed_item,
+        )
+
+        third = refresh_favorites(
+            self.db,
+            FakeFavoritesClient([make_track("101:201", title="Keep Song", artists=("Artist",))]),
+            now=NOW3,
+        )
+        re_added = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? AND track_id='101:201'",
+            (third["run_id"],),
+        )[0]
+        self.assertEqual(re_added["status"], "missing")
+        re_added_result = match_favorites(self.db, now=NOW4)
+
+        self.assertEqual(re_added_result["present"], 1)
+        item = self.rows(
+            "SELECT * FROM sync_item WHERE run_id=? AND track_id='101:201'",
+            (third["run_id"],),
+        )[0]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual((item["recording_id"], item["file_id"]), (1, 1))
+        self.assertEqual(item["match_reason_code"], "yandex_id_match")
+        state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.assertEqual(state["status"], "present")
+
+    def test_repeated_matching_is_idempotent(self):
+        self.seed_local(
+            1,
+            1,
+            title="Idem Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_run",
+            [{
+                "track_id": "101:201",
+                "title": "Idem Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+        )
+        first = match_favorites(self.db, now=NOW2)
+        item_before = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        state_before = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        run_before = self.rows("SELECT * FROM sync_run WHERE id='sync_run'")[0]
+        self.assertEqual(state_before["revision"], 1)
+
+        second = match_favorites(self.db, now=NOW2)
+
+        self.assertEqual(second, first)
+        self.assertEqual(self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0], item_before)
+        self.assertEqual(
+            self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0],
+            state_before,
+        )
+        self.assertEqual(self.rows("SELECT * FROM sync_run WHERE id='sync_run'")[0], run_before)
+
+        self.db.conn.execute(
+            "UPDATE sync_item SET title='Idem Song (Remix)' WHERE run_id='sync_run' AND track_id='101:201'"
+        )
+        self.db.conn.commit()
+        changed = match_favorites(self.db, now=NOW3)
+        state_changed = self.rows(
+            "SELECT * FROM yandex_track_matches WHERE track_id='101:201'"
+        )[0]
+        self.assertEqual(changed["uncertain"], 1)
+        self.assertEqual(state_changed["revision"], 2)
+        item_changed = self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0]
+        repeated = match_favorites(self.db, now=NOW3)
+        self.assertEqual(repeated["uncertain"], 1)
+        self.assertEqual(
+            self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]["revision"],
+            2,
+        )
+        self.assertEqual(
+            self.rows("SELECT * FROM sync_item WHERE run_id='sync_run'")[0],
+            item_changed,
+        )
+
+    def test_historical_snapshot_targets_are_rejected(self):
+        self.seed_local(
+            1,
+            1,
+            title="History Song",
+            artists=["Artist"],
+            fingerprint=fingerprint_bytes(1),
+        )
+        self.seed_snapshot(
+            "sync_first",
+            [{
+                "track_id": "101:201",
+                "title": "History Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW1,
+        )
+        match_favorites(self.db, now=NOW1)
+        old_item = self.rows("SELECT * FROM sync_item WHERE run_id='sync_first'")[0]
+        old_state = self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0]
+        self.seed_snapshot(
+            "sync_second",
+            [{
+                "track_id": "101:201",
+                "title": "History Song",
+                "artists": ["Artist"],
+                "duration_ms": 200000,
+            }],
+            finished_at=NOW2,
+        )
+
+        with self.assertRaises(ValueError):
+            match_favorites(self.db, run_id="sync_first", now=NOW3)
+
+        self.assertEqual(self.rows("SELECT * FROM sync_item WHERE run_id='sync_first'")[0], old_item)
+        self.assertEqual(
+            self.rows("SELECT * FROM yandex_track_matches WHERE track_id='101:201'")[0],
+            old_state,
+        )
 
 
 if __name__ == "__main__":
