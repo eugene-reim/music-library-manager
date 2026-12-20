@@ -24,6 +24,8 @@ TABLES = {
             status TEXT NOT NULL DEFAULT 'missing',
             recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
             file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+            stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
+            stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
             match_confidence TEXT,
             match_reason_code TEXT,
             match_evidence_json TEXT NOT NULL DEFAULT '{}',
@@ -67,6 +69,10 @@ COLUMNS = {
         ("sync_item_id", "sync_item_id INTEGER REFERENCES sync_item(id) ON DELETE SET NULL"),
         ("connection_id", "connection_id TEXT"),
         ("track_id", "track_id TEXT"),
+    ),
+    "yandex_track_matches": (
+        ("stable_recording_id", "stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL"),
+        ("stable_file_id", "stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL"),
     ),
 }
 

@@ -79,6 +79,9 @@ def test_fresh_upgrade_head_creates_yandex_matching_schema(tmp_path):
     assert {"yandex_track_matches", "yandex_match_invalidations"}.issubset(
         table_names(database_path)
     )
+    assert {"stable_recording_id", "stable_file_id"}.issubset(
+        columns(database_path, "yandex_track_matches")
+    )
     indexes = index_sql(database_path)
     assert "uq_review_queue_active_yandex_match" in indexes
     review_definition = indexes["uq_review_queue_active_yandex_match"].lower()
@@ -240,6 +243,9 @@ def test_worker_catalog_reports_schema_version_8_and_upgrades_v7(tmp_path):
         assert SYNC_COLUMNS.issubset(columns(database_path, "sync_item"))
         assert REVIEW_COLUMNS.issubset(columns(database_path, "review_queue"))
         assert {"yandex_track_matches", "yandex_match_invalidations"}.issubset(table_names(database_path))
+        assert {"stable_recording_id", "stable_file_id"}.issubset(
+            columns(database_path, "yandex_track_matches")
+        )
         assert "uq_review_queue_active_yandex_match" in index_sql(database_path)
         assert "idx_sync_item_match" in index_sql(database_path)
     finally:

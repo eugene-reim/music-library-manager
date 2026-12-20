@@ -599,6 +599,8 @@ CREATE TABLE IF NOT EXISTS yandex_track_matches (
     status TEXT NOT NULL DEFAULT 'missing',
     recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
     file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
+    stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,
+    stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
     match_confidence TEXT,
     match_reason_code TEXT,
     match_evidence_json TEXT NOT NULL DEFAULT '{}',
@@ -950,6 +952,10 @@ class CatalogDB:
                 "match_evidence_json": "match_evidence_json TEXT NOT NULL DEFAULT '{}'",
                 "matched_at": "matched_at TEXT",
                 "match_invalidated_at": "match_invalidated_at TEXT",
+            },
+            "yandex_track_matches": {
+                "stable_recording_id": "stable_recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL",
+                "stable_file_id": "stable_file_id INTEGER REFERENCES files(id) ON DELETE SET NULL",
             },
         }
         for table, columns in additions.items():

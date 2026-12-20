@@ -346,11 +346,7 @@ def _evaluate_item(
         "selected": None,
         "review_reason": None,
     }
-    if not norm_text(title) or not target_artists_norm:
-        reason = "insufficient_metadata"
-        evidence = dict(evidence_base)
-        evidence["review_reason"] = reason
-        return "uncertain_match", UNCERTAIN_LOW, reason, None, evidence, 0
+    insufficient_metadata = not norm_text(title) or not target_artists_norm
 
     near: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
     available_candidates: List[Dict[str, Any]] = []
@@ -413,11 +409,13 @@ def _evaluate_item(
         if method:
             strong[candidate["recording_id"]] = (candidate, relation, method)
 
-    state_recording_id = (
-        int(state["recording_id"])
-        if state is not None and state.get("recording_id") is not None
-        else None
-    )
+    state_recording_id = None
+    if state is not None:
+        stable_id = state.get("stable_recording_id")
+        if stable_id is None:
+            stable_id = state.get("recording_id")
+        if stable_id is not None:
+            state_recording_id = int(stable_id)
     if state_recording_id is not None and state_recording_id not in invalidated_recordings:
         linked = next(
             (
@@ -672,7 +670,11 @@ def _evaluate_item(
         evidence = {**evidence_base, "review_reason": None}
         return "missing", CONFIDENCE_NONE, reason, None, evidence, invalidated_skipped
 
-    reason = _uncertain_reason(near, target)
+    reason = (
+        "insufficient_metadata"
+        if insufficient_metadata
+        else _uncertain_reason(near, target)
+    )
     for candidate, relation in near:
         summary_candidates.append(
             _candidate_safe_summary(
@@ -773,15 +775,26 @@ def _upsert_track_state(
         fingerprint_algorithm = (
             selected.get("fingerprint_algorithm") if selected is not None else None
         )
+        stable_recording_id = recording_id
+        stable_file_id = file_id
         db.conn.execute(
             "INSERT INTO yandex_track_matches(connection_id, track_id, status, recording_id, "
-            "file_id, match_confidence, match_reason_code, match_evidence_json, metadata_hash, "
-            "reference_fingerprint, fingerprint_algorithm, last_run_id, revision, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+            "file_id, stable_recording_id, stable_file_id, match_confidence, match_reason_code, "
+            "match_evidence_json, metadata_hash, reference_fingerprint, fingerprint_algorithm, "
+            "last_run_id, revision, created_at, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
             (
                 connection_id,
                 str(item["track_id"]),
-                *values,
+                status,
+                recording_id,
+                file_id,
+                stable_recording_id,
+                stable_file_id,
+                confidence,
+                reason_code,
+                evidence_json,
+                item["metadata_hash"],
                 reference_fingerprint,
                 fingerprint_algorithm,
                 run_id,
@@ -811,13 +824,29 @@ def _upsert_track_state(
         if selected is not None
         else existing["fingerprint_algorithm"]
     )
+    stable_recording_id = (
+        recording_id
+        if selected is not None
+        else existing["stable_recording_id"]
+    )
+    stable_file_id = (
+        file_id if selected is not None else existing["stable_file_id"]
+    )
     db.conn.execute(
         "UPDATE yandex_track_matches SET status=?, recording_id=?, file_id=?, "
-        "match_confidence=?, match_reason_code=?, match_evidence_json=?, metadata_hash=?, "
-        "reference_fingerprint=?, fingerprint_algorithm=?, last_run_id=?, revision=?, updated_at=? "
-        "WHERE id=?",
+        "stable_recording_id=?, stable_file_id=?, match_confidence=?, match_reason_code=?, "
+        "match_evidence_json=?, metadata_hash=?, reference_fingerprint=?, "
+        "fingerprint_algorithm=?, last_run_id=?, revision=?, updated_at=? WHERE id=?",
         (
-            *values,
+            status,
+            recording_id,
+            file_id,
+            stable_recording_id,
+            stable_file_id,
+            confidence,
+            reason_code,
+            evidence_json,
+            item["metadata_hash"],
             reference_fingerprint,
             fingerprint_algorithm,
             run_id,
@@ -985,6 +1014,44 @@ def _resolve_yandex_reviews(
     return resolved
 
 
+def _state_matches_item_input(state: Dict[str, Any], item: Dict[str, Any]) -> bool:
+    evidence = _parse_json(state.get("match_evidence_json"), {})
+    if not isinstance(evidence, dict):
+        return False
+    track = evidence.get("track")
+    if not isinstance(track, dict):
+        return False
+    current_duration = item["duration_ms"]
+    if isinstance(current_duration, bool) or not isinstance(current_duration, (int, float)):
+        current_duration = None
+    else:
+        current_duration = int(current_duration)
+    expected = {
+        "track_id": str(item["track_id"]),
+        "title": str(item["title"] or ""),
+        "artists": _artists_from_item(item),
+        "album": item["album"],
+        "album_id": item["album_id"],
+        "duration_ms": current_duration,
+        "isrc": _normalize_isrc(item["isrc"]),
+        "available": bool(item["available"]),
+    }
+    return all(track.get(key) == value for key, value in expected.items())
+
+
+def _latest_invalidation_stamp(
+    db: Any,
+    connection_id: str,
+    track_id: str,
+) -> Optional[str]:
+    row = db.conn.execute(
+        "SELECT MAX(created_at) AS stamp FROM yandex_match_invalidations "
+        "WHERE connection_id=? AND track_id=?",
+        (connection_id, str(track_id)),
+    ).fetchone()
+    return str(row["stamp"]) if row is not None and row["stamp"] else None
+
+
 def _reconcile_removed_track(
     db: Any,
     *,
@@ -1091,21 +1158,31 @@ def match_favorites(
             continue
         if item["status"] == "source_unavailable":
             continue
+        if (
+            state is not None
+            and str(state.get("last_run_id") or "") == selected_run_id
+            and str(state.get("status") or "") == str(item["status"])
+            and item["status"] in ("present", "missing", "uncertain_match")
+            and _state_matches_item_input(state, item)
+        ):
+            result["processed"] += 1
+            if item["status"] == "present":
+                result["present"] += 1
+            elif item["status"] == "missing":
+                result["missing"] += 1
+            else:
+                result["uncertain"] += 1
+            continue
         invalidated_recordings = {
             recording_id
             for track_id, recording_id in invalidations
             if track_id == str(item["track_id"])
         }
-        evaluation_state = (
-            state
-            if state is not None and state.get("last_run_id") != selected_run_id
-            else None
-        )
         status, confidence, reason, selected, evidence, skipped = _evaluate_item(
             item,
             candidates,
             invalidated_recordings,
-            state=evaluation_state,
+            state=state,
             config=config,
         )
         result["processed"] += 1
@@ -1114,6 +1191,15 @@ def match_favorites(
         recording_id = selected["recording_id"] if selected is not None else None
         file_id = selected["file_id"] if selected is not None else None
         matched_at = stamp if status == "present" else None
+        invalidated_at = (
+            item["match_invalidated_at"] or _latest_invalidation_stamp(
+                db,
+                connection_id,
+                str(item["track_id"]),
+            )
+            if reason == "manual_match_invalidated"
+            else None
+        )
         review_change = None
         resolved_reviews = 0
         try:
@@ -1121,7 +1207,7 @@ def match_favorites(
             db.conn.execute(
                 "UPDATE sync_item SET status=?, recording_id=?, file_id=?, match_confidence=?, "
                 "match_reason_code=?, match_evidence_json=?, matched_at=?, "
-                "match_invalidated_at=NULL, updated_at=? WHERE id=? AND run_id=?",
+                "match_invalidated_at=?, updated_at=? WHERE id=? AND run_id=?",
                 (
                     status,
                     recording_id,
@@ -1130,6 +1216,7 @@ def match_favorites(
                     reason,
                     evidence_json,
                     matched_at,
+                    invalidated_at,
                     stamp,
                     item["id"],
                     selected_run_id,
@@ -1248,7 +1335,7 @@ def _invalidation_candidate(
     if recording_id is None:
         candidate = item["recording_id"]
         if candidate is None and state is not None:
-            candidate = state["recording_id"]
+            candidate = state["recording_id"] or state["stable_recording_id"]
         if candidate is None:
             raise ValueError("no match candidate to invalidate")
     else:
@@ -1271,6 +1358,12 @@ def _invalidation_candidate(
         and state["file_id"] is not None
     ):
         file_id = int(state["file_id"])
+    elif (
+        state is not None
+        and state["stable_recording_id"] == recording_id
+        and state["stable_file_id"] is not None
+    ):
+        file_id = int(state["stable_file_id"])
     else:
         row = db.conn.execute(
             "SELECT id FROM files WHERE recording_id=? "
@@ -1357,28 +1450,42 @@ def invalidate_favorite_match(
             stamp=stamp,
         )
         eval_state = dict(state) if state is not None else None
-        if (
-            state is not None
-            and (
-                state["recording_id"] == rejected_recording_id
-                or (
-                    rejected_file_id is not None
-                    and state["file_id"] == rejected_file_id
+        if state is not None:
+            outcome_matches = state["recording_id"] == rejected_recording_id
+            stable_matches = state["stable_recording_id"] == rejected_recording_id
+            outcome_file_matches = (
+                rejected_file_id is not None and state["file_id"] == rejected_file_id
+            )
+            stable_file_matches = (
+                rejected_file_id is not None
+                and state["stable_file_id"] == rejected_file_id
+            )
+            source_matches = (
+                outcome_matches
+                or stable_matches
+                or outcome_file_matches
+                or stable_file_matches
+            )
+            if source_matches:
+                clear_stable = stable_matches or stable_file_matches
+                db.conn.execute(
+                    "UPDATE yandex_track_matches SET reference_fingerprint=NULL, "
+                    "fingerprint_algorithm=NULL, "
+                    "stable_recording_id=CASE WHEN ? THEN NULL ELSE stable_recording_id END, "
+                    "stable_file_id=CASE WHEN ? THEN NULL ELSE stable_file_id END WHERE id=?",
+                    (1 if clear_stable else 0, 1 if clear_stable else 0, state["id"]),
                 )
-            )
-        ):
-            db.conn.execute(
-                "UPDATE yandex_track_matches SET reference_fingerprint=NULL, "
-                "fingerprint_algorithm=NULL WHERE id=?",
-                (state["id"],),
-            )
-            eval_state["reference_fingerprint"] = None
-            eval_state["fingerprint_algorithm"] = None
-        if (
-            eval_state is not None
-            and eval_state.get("recording_id") != rejected_recording_id
-        ):
-            eval_state = None
+                eval_state["reference_fingerprint"] = None
+                eval_state["fingerprint_algorithm"] = None
+                if outcome_matches:
+                    eval_state["recording_id"] = None
+                if outcome_file_matches:
+                    eval_state["file_id"] = None
+                if clear_stable:
+                    eval_state["stable_recording_id"] = None
+                    eval_state["stable_file_id"] = None
+            if eval_state is not None and not source_matches:
+                eval_state = None
         invalidated_recordings = {
             int(row["recording_id"])
             for row in db.conn.execute(
